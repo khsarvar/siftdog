@@ -1,17 +1,21 @@
-# Siftdog — open-source, self-hosted Tavily alternative
+# Siftdog — open-source web search API for AI agents, Tavily-compatible
 
 [![CI](https://github.com/khsarvar/siftdog/actions/workflows/ci.yml/badge.svg)](https://github.com/khsarvar/siftdog/actions/workflows/ci.yml)
+[![Tavily client compatibility](https://github.com/khsarvar/siftdog/actions/workflows/compat.yml/badge.svg)](https://github.com/khsarvar/siftdog/actions/workflows/compat.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![PyPI](https://img.shields.io/pypi/v/siftdog.svg)](https://pypi.org/project/siftdog/)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)
 
 **[Website](https://siftdog.com/) · [Benchmark](https://siftdog.com/benchmark/) · [Blog](https://siftdog.com/blog/) · [Hosted waitlist](https://siftdog.com/hosted/)**
 
-**Siftdog is an open-source, self-hosted web search API for AI agents and LLM apps, and a drop-in
-replacement for the [Tavily](https://tavily.com) API.** It serves the same `/search`,
-`/extract`, `/crawl` and `/map` endpoints with the same request and response shapes, so code
-written for Tavily (including the official Python SDK and the LangChain integration) works
-against your own server by changing only the base URL. It needs no search API key.
+**Siftdog is an open-source web search, extract and crawl API for AI agents and LLM apps that you
+run on your own servers, MIT licensed, with a built-in MCP server.** It needs no search API key
+and has no per-search bill, and your queries and the pages you fetch stay on your infrastructure.
+
+It speaks the [Tavily](https://tavily.com) API: the same `/search`, `/extract`, `/crawl` and
+`/map` endpoints with the same request and response shapes, so code written for Tavily
+(including the official Python SDK and the LangChain integration) works by changing only the
+base URL. That works in both directions, so adopting Siftdog doesn't lock you in.
 
 <!-- mcp-name: io.github.khsarvar/siftdog -->
 
@@ -48,8 +52,15 @@ search = TavilySearch(
 search.invoke({"query": "what is BM25 ranking"})
 ```
 
-Tested with `tavily-python` 0.8.4 (search, extract, crawl, map; sync and async) and
-`langchain-tavily` 0.2.18 (search, extract).
+Tested with `tavily-python` 0.8.5 (search, extract, crawl, map; sync and async) and
+`langchain-tavily` 0.2.18 (search, extract). The
+[compatibility workflow](.github/workflows/compat.yml) reruns these checks
+([`tests/test_tavily_sdk.py`](tests/test_tavily_sdk.py)) every week against the latest client
+releases.
+
+**Compatibility policy:** the request and response shapes of the four endpoints stay
+Tavily-compatible. Anything Siftdog adds is an optional request field or an extra response field,
+which Tavily clients ignore.
 
 ## Quick start
 
@@ -149,15 +160,17 @@ Measured results: [Siftdog vs Tavily search benchmark](https://siftdog.com/bench
 
 **When to pick something else:** if you'd rather not run infrastructure, or you want Tavily's
 neural reranking, use hosted Tavily. If you need JavaScript-rendered pages or a scraping
-platform with more features, look at Firecrawl or crw. Siftdog is for teams that want the
-Tavily API on their own servers under a permissive license.
+platform with more features, look at Firecrawl or crw. Siftdog is for teams that want a web
+search API on their own servers, under a permissive license, with the option to keep or drop
+Tavily-compatible clients.
 
 ## FAQ
 
 ### What is Siftdog?
-Siftdog is an open-source web search and extraction API for AI agents. It reproduces the Tavily
-API (`/search`, `/extract`, `/crawl`, `/map`) on infrastructure you run yourself, using SearXNG
-for search results, trafilatura for content extraction and BM25 for relevance ranking.
+Siftdog is an open-source web search and extraction API for AI agents that runs on
+infrastructure you control. It uses SearXNG for search results, trafilatura for content
+extraction and BM25 for relevance ranking, and serves a Tavily-compatible API (`/search`,
+`/extract`, `/crawl`, `/map`) plus an MCP server.
 
 ### Is Siftdog a drop-in replacement for Tavily?
 For the four core endpoints, yes. The request and response fields match Tavily's, and the
@@ -245,4 +258,5 @@ hostile multi-tenant deployments, also restrict egress at the network level.
 
 Siftdog is released under the [MIT License](LICENSE). The "Siftdog" name is covered
 separately by the [trademark policy](TRADEMARKS.md): use the code freely, but forks and hosted
-services need a different name.
+services need a different name. Tavily is a trademark of its owner; Siftdog is an independent
+project, not affiliated with or endorsed by Tavily.
