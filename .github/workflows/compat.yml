@@ -1,0 +1,51 @@
+name: Tavily client compatibility
+
+# Runs tests/test_tavily_sdk.py against the latest tavily-python and langchain-tavily releases,
+# so an upstream change that breaks the drop-in path shows up here before users report it.
+on:
+  schedule:
+    - cron: "17 6 * * 1" # Mondays 06:17 UTC
+  pull_request:
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "pyproject.toml"
+      - ".github/workflows/compat.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compat:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: pip install -e ".[dev,compat]" --upgrade
+      - name: Client versions
+        run: pip list 2>/dev/null | grep -i tavily | tee -a "$GITHUB_STEP_SUMMARY"
+      - run: pytest tests/test_tavily_sdk.py -v
+
+  report:
+    # A scheduled failure means a new client release broke compatibility: open (or update) an issue.
+    needs: compat
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Tavily client compatibility check failing"
+          existing=$(gh issue list --state open --search "\"$title\" in:title" --json number --jq '.[0].number')
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body "Still failing: $RUN_URL"
+          else
+            gh issue create --title "$title" --body "The weekly run against the latest tavily-python / langchain-tavily failed: $RUN_URL"
+          fi

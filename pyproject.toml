@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "siftdog"
 version = "0.3.0"
-description = "Open-source, self-hosted Tavily alternative: a web search, extract and crawl API for AI agents."
+description = "Open-source web search, extract and crawl API for AI agents: self-hosted, MIT licensed, Tavily-compatible."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
@@ -37,6 +37,8 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "pytest-asyncio>=0.24", "ruff==0.16.9"]
+# Official Tavily clients, for tests/test_tavily_sdk.py (unpinned: the compat workflow tests the latest)
+compat = ["tavily-python", "langchain-tavily"]
 
 [project.urls]
 Homepage = "https://siftdog.com/"
