@@ -34,7 +34,10 @@ def extract(page: Page, *, fmt: str = "markdown", advanced: bool = False) -> Doc
         favor_recall=advanced,
         favor_precision=not advanced,
     )
-    meta = trafilatura.extract_metadata(page.html, default_url=page.url)
+    # extensive=False: take dates only from structured markup (meta tags, JSON-LD, <time>, the
+    # URL). Extensive search guesses from free text and footers, which on reference pages
+    # yields confident nonsense (docs.python.org's 3.14 notes came back as 2010-03-14).
+    meta = trafilatura.extract_metadata(page.html, default_url=page.url, extensive=False)
     images, links = _images_and_links(page)
     return Document(
         url=page.url,
