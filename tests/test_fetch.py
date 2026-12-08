@@ -48,6 +48,32 @@ def test_extract_resolves_links_and_images():
     assert doc.images == ["https://site.com/dir/img.png"]
 
 
+_BODY = """<article><p>Enough body text here to be kept by the extractor as main content of
+  this page, repeated so it clears the minimum length threshold comfortably. Python 3.14
+  was released on 7 October 2025, and this project has been around since 2002.</p></article>
+  <footer>&copy; Copyright 2002-2026, Example Foundation. Last updated Mar 14, 2010.</footer>"""
+
+
+def test_extract_does_not_guess_dates_from_page_text():
+    # Reference pages mention many dates; guessing from free text gave docs.python.org's
+    # "What's new in Python 3.14" a published_date of 2010-03-14.
+    html = f"<html><head><title>T</title></head><body>{_BODY}</body></html>"
+    doc = extract(
+        Page(
+            url="https://docs.example.org/3/whatsnew/3.14.html", html=html, content_type="text/html"
+        )
+    )
+    assert doc.published_date is None
+
+
+def test_extract_reads_dates_from_page_metadata():
+    html = f"""<html><head><title>T</title>
+      <meta property="article:published_time" content="2025-10-08T09:30:00+00:00">
+      </head><body>{_BODY}</body></html>"""
+    doc = extract(Page(url="https://news.example.com/story", html=html, content_type="text/html"))
+    assert doc.published_date == "2025-10-08"
+
+
 class RecordingBackend(httpcore.AsyncMockBackend):
     """Mock network: records the address connected to and the TLS server_hostname."""
 
