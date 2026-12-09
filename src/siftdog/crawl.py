@@ -105,4 +105,6 @@ async def _fetch_doc(
         page = await fetcher.fetch(url, allow=allow)
     except FetchError:
         return None
-    return await asyncio.to_thread(extract, page, fmt=fmt, advanced=advanced)
+    return await asyncio.to_thread(
+        extract, page, fmt=fmt, advanced=advanced, sanitize=fetcher.sanitize
+    )

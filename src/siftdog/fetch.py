@@ -113,6 +113,7 @@ class Fetcher:
     def __init__(self, client: httpx.AsyncClient, settings: Settings):
         self._client = client
         self._settings = settings
+        self.sanitize = settings.sanitize_content  # read by callers of extract()
         self._semaphore = asyncio.Semaphore(settings.fetch_concurrency)
 
     async def fetch(self, url: str, allow: Callable[[str], bool] | None = None) -> Page:

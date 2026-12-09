@@ -3,6 +3,7 @@
 
 import asyncio
 import logging
+from dataclasses import replace
 from urllib.parse import urlsplit
 
 from .answer import AnswerGenerator
@@ -13,6 +14,7 @@ from .models import SearchRequest, SearchResult
 from .policy import UNRESTRICTED, Policy, RateLimiter
 from .providers import Hit, SearchProvider
 from .rank import best_chunks, bm25_scores, combine_scores
+from .sanitize import clean_text
 
 log = logging.getLogger(__name__)
 
@@ -84,6 +86,10 @@ class SearchService:
     async def _build_results(
         self, req: SearchRequest, hits: list[Hit], policy: Policy
     ) -> list[SearchResult]:
+        if self.fetcher.sanitize:  # snippets come from engines/APIs and can carry hidden text
+            hits = [
+                replace(h, title=clean_text(h.title), snippet=clean_text(h.snippet)) for h in hits
+            ]
         advanced = req.search_depth == "advanced"
         raw_fmt = "text" if req.include_raw_content == "text" else "markdown"
         docs: list[Document | None] = [None] * len(hits)
@@ -124,4 +130,6 @@ class SearchService:
         except FetchError as e:
             log.info("fetch failed for %s: %s", url, e)
             return None
-        return await asyncio.to_thread(extract, page, fmt=fmt, advanced=advanced)
+        return await asyncio.to_thread(
+            extract, page, fmt=fmt, advanced=advanced, sanitize=self.fetcher.sanitize
+        )

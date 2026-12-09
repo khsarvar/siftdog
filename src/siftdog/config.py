@@ -42,6 +42,10 @@ class Settings(BaseSettings):
 
     crawl_max_limit: int = 200
 
+    # Remove hidden elements and invisible characters from page text and search snippets
+    # before they reach the caller (prompt-injection defence); see sanitize.py.
+    sanitize_content: bool = True
+
     # Extra Host headers the MCP endpoint (/mcp) accepts besides localhost, e.g.
     # "search.example.com,search.example.com:*". Others get 421 (DNS-rebinding protection).
     mcp_allowed_hosts: Annotated[list[str], NoDecode] = Field(default_factory=list)

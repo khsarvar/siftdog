@@ -27,6 +27,8 @@ log = logging.getLogger(__name__)
 # Fetches made while an operation runs. asyncio tasks copy the context but share this list,
 # so fetches from gathered tasks land in the operation's record.
 _fetches: ContextVar[list[dict] | None] = ContextVar("siftdog_audit_fetches", default=None)
+# Pages where sanitizing removed or flagged something (see sanitize.py).
+_sanitized: ContextVar[list[dict] | None] = ContextVar("siftdog_audit_sanitized", default=None)
 
 REFUSED = {401, 403, 429}
 
@@ -42,6 +44,14 @@ def note_fetch(url: str, *, outcome: str, final_url: str | None = None, error: s
     if error:
         entry["error"] = error
     fetches.append(entry)
+
+
+def note_sanitized(url: str, counts: dict[str, int]) -> None:
+    """Called by extract() when a page had hidden content, invisible characters or
+    instruction-like phrases; a no-op outside an audited operation."""
+    sanitized = _sanitized.get()
+    if sanitized is not None:
+        sanitized.append({"url": url, **counts})
 
 
 class AuditLog:
@@ -98,7 +108,9 @@ async def audited(
         fields.pop("query", None)
     record: dict[str, Any] = {"time": _now(), "event": event, "key": key, **fields}
     fetches: list[dict] = []
+    sanitized: list[dict] = []
     token = _fetches.set(fetches)
+    sanitized_token = _sanitized.set(sanitized)
     start = time.perf_counter()
     try:
         yield record
@@ -113,7 +125,10 @@ async def audited(
         raise
     finally:
         _fetches.reset(token)
+        _sanitized.reset(sanitized_token)
         record["fetches"] = fetches
+        if sanitized:
+            record["sanitized"] = sanitized
         record["duration_ms"] = round((time.perf_counter() - start) * 1000)
         if audit is not None:
             audit.write(record)
