@@ -14,6 +14,9 @@ class Settings(BaseSettings):
     api_keys: Annotated[list[str], NoDecode] = Field(default_factory=list)
     # TOML file of per-key policies (domains, endpoints, rate limits); see policy.py.
     policy_file: str = ""
+    # Audit log of every operation (JSON lines): a file path, "-" (stdout), "stderr", or off.
+    audit_log: str = ""
+    audit_log_queries: bool = True  # false = leave search query text out of audit records
 
     # Search backends in fallback order: searxng (no key), brave, exa, parallel, tavily.
     # Keyed backends use the operator's own API key below.

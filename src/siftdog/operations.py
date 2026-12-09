@@ -2,7 +2,8 @@
 
 Each operation takes a request model and the caller's Policy, and returns the Tavily-shaped
 response model. Failures the caller should see are raised as OperationError(status, message);
-REST maps them to HTTPException and MCP to tool errors.
+REST maps them to HTTPException and MCP to tool errors. Every operation, refused or not, is
+written to the audit log when one is configured.
 """
 
 import asyncio
@@ -10,6 +11,7 @@ import re
 import time
 
 from .answer import AnswerError
+from .audit import audited, urls
 from .config import Settings
 from .crawl import normalize_start_url, traverse
 from .extract import extract
@@ -68,6 +70,15 @@ def scope_search(req: SearchRequest, policy: Policy) -> SearchRequest:
 async def run_search(
     service: SearchService, req: SearchRequest, policy: Policy = UNRESTRICTED
 ) -> SearchResponse:
+    async with audited(service.audit, "search", policy.name, query=req.query) as record:
+        resp = await _search(service, req, policy, record)
+        record.update(results=urls(resp.results), answer=resp.answer is not None)
+        return resp
+
+
+async def _search(
+    service: SearchService, req: SearchRequest, policy: Policy, record: dict
+) -> SearchResponse:
     start = time.perf_counter()
     admit(service, policy, "search")
     if req.include_answer and service.answerer is None:
@@ -75,6 +86,7 @@ async def run_search(
     if req.include_answer and not policy.allow_answers:
         raise OperationError(403, f"key '{policy.name}' is not allowed to use include_answer")
     req = scope_search(req, policy)
+    record.update(include_domains=req.include_domains, exclude_domains=req.exclude_domains)
     try:
         results, images = await service.search(req, policy)
     except ProviderError as e:
@@ -100,8 +112,20 @@ async def run_search(
 async def run_extract(
     service: SearchService, req: ExtractRequest, policy: Policy = UNRESTRICTED
 ) -> ExtractResponse:
+    requested = [req.urls] if isinstance(req.urls, str) else req.urls
+    async with audited(service.audit, "extract", policy.name, urls=requested) as record:
+        resp = await _extract(service, req, policy, requested)
+        record.update(
+            results=urls(resp.results),
+            failed=[{"url": f.url, "error": f.error} for f in resp.failed_results],
+        )
+        return resp
+
+
+async def _extract(
+    service: SearchService, req: ExtractRequest, policy: Policy, urls: list[str]
+) -> ExtractResponse:
     start = time.perf_counter()
-    urls = [req.urls] if isinstance(req.urls, str) else req.urls
     if not urls or len(urls) > 20:
         raise OperationError(400, "provide between 1 and 20 urls")
     admit(service, policy, "extract")
@@ -142,6 +166,15 @@ def scope_traversal(
 async def run_crawl(
     service: SearchService, settings: Settings, req: CrawlRequest, policy: Policy = UNRESTRICTED
 ) -> CrawlResponse:
+    async with audited(service.audit, "crawl", policy.name, url=req.url) as record:
+        resp = await _crawl(service, settings, req, policy)
+        record.update(limit=req.limit, results=urls(resp.results))
+        return resp
+
+
+async def _crawl(
+    service: SearchService, settings: Settings, req: CrawlRequest, policy: Policy
+) -> CrawlResponse:
     start = time.perf_counter()
     scope_traversal(service, settings, req, policy, "crawl")
     try:
@@ -170,6 +203,15 @@ async def run_crawl(
 
 async def run_map(
     service: SearchService, settings: Settings, req: MapRequest, policy: Policy = UNRESTRICTED
+) -> MapResponse:
+    async with audited(service.audit, "map", policy.name, url=req.url) as record:
+        resp = await _map(service, settings, req, policy)
+        record.update(limit=req.limit, results=resp.results)
+        return resp
+
+
+async def _map(
+    service: SearchService, settings: Settings, req: MapRequest, policy: Policy
 ) -> MapResponse:
     start = time.perf_counter()
     scope_traversal(service, settings, req, policy, "map")

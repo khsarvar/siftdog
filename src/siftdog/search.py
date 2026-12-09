@@ -6,6 +6,7 @@ import logging
 from urllib.parse import urlsplit
 
 from .answer import AnswerGenerator
+from .audit import AuditLog
 from .extract import Document, extract
 from .fetch import Fetcher, FetchError
 from .models import SearchRequest, SearchResult
@@ -35,11 +36,16 @@ def resolve_time_range(req: SearchRequest) -> str | None:
 
 class SearchService:
     def __init__(
-        self, provider: SearchProvider, fetcher: Fetcher, answerer: AnswerGenerator | None
+        self,
+        provider: SearchProvider,
+        fetcher: Fetcher,
+        answerer: AnswerGenerator | None,
+        audit: AuditLog | None = None,
     ):
         self.provider = provider
         self.fetcher = fetcher
         self.answerer = answerer
+        self.audit = audit
         self.limiter = RateLimiter()
 
     async def search(
