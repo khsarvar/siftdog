@@ -1,0 +1,294 @@
+"""Per-key policies: file parsing, key resolution, rate limits, and enforcement on every
+endpoint over REST and MCP."""
+
+import hashlib
+from datetime import date
+
+import httpx
+import pytest
+from conftest import FakeAnswerer, FakeProvider, mock_transport
+from fastapi.testclient import TestClient
+from mcp.client import Client
+
+from siftdog.app import create_app
+from siftdog.config import Settings
+from siftdog.fetch import BLOCKED, Fetcher
+from siftdog.mcp_server import build_mcp
+from siftdog.policy import Policy, PolicyError, PolicySet, RateLimiter
+from siftdog.search import SearchService
+
+POLICY = """
+[default]
+blocked_domains = ["other.org"]
+
+[keys.docs-only]
+key = "k-docs"
+allowed_domains = ["docs.example.com"]
+endpoints = ["search", "extract", "map", "crawl"]
+allow_answers = false
+max_crawl_pages = 1
+
+[keys.search-only]
+key_sha256 = "{sha}"
+endpoints = ["search"]
+requests_per_minute = 2
+"""
+
+
+def policy_file(tmp_path, text: str = POLICY) -> str:
+    path = tmp_path / "policy.toml"
+    path.write_text(text.replace("{sha}", hashlib.sha256(b"k-search").hexdigest()))
+    return str(path)
+
+
+def client(tmp_path, hits, api_keys=(), text: str = POLICY, transport=None) -> TestClient:
+    settings = Settings(
+        api_keys=list(api_keys),
+        policy_file=policy_file(tmp_path, text),
+        allow_private_networks=True,
+        _env_file=None,
+    )
+    fetcher = Fetcher(httpx.AsyncClient(transport=transport or mock_transport()), settings)
+    service = SearchService(FakeProvider(hits), fetcher, FakeAnswerer())
+    return TestClient(create_app(settings, service))
+
+
+def auth(key: str) -> dict:
+    return {"Authorization": f"Bearer {key}"}
+
+
+# Loading and resolving
+
+
+def test_key_sections_inherit_default_and_api_keys_get_default(tmp_path):
+    policies = PolicySet.load(["k-plain"], policy_file(tmp_path))
+    docs = policies.resolve("k-docs")
+    assert docs.name == "docs-only"
+    assert docs.blocked_domains == ("other.org",)  # inherited
+    assert docs.allowed_domains == ("docs.example.com",)
+    plain = policies.resolve("k-plain")
+    assert plain.name == "api-key-1" and plain.blocked_domains == ("other.org",)
+    assert policies.resolve("k-search").endpoints == {"search"}
+    assert policies.resolve("wrong") is None and policies.resolve(None) is None
+
+
+def test_no_keys_means_anonymous_default_policy(tmp_path):
+    text = '[default]\nblocked_domains = ["other.org"]\n'
+    policy = PolicySet.load([], policy_file(tmp_path, text)).resolve(None)
+    assert policy.name == "anonymous" and not policy.allows_url("https://x.other.org/")
+
+
+@pytest.mark.parametrize(
+    ("text", "error"),
+    [
+        ("[default]\nallowed_domain = []\n", "unknown setting"),
+        ("[keys.a]\nkey = 'x'\nendpoints = ['search', 'delete']\n", "endpoints must be"),
+        ("[keys.a]\nkey = 'x'\nrequests_per_minute = 0\n", "positive integer"),
+        ("[keys.a]\nkey = 'x'\nkey_sha256 = 'ab'\n", "not both"),
+        ("[keys.a]\nallow_answers = true\n", "needs key or key_sha256"),
+        ("[keys.a]\nkey_sha256 = 'abcd'\n", "64 hex characters"),
+        ("[default]\nkey = 'x'\n", "can't have a key"),
+        ("[keys.a]\nkey = 'x'\n[keys.b]\nkey = 'x'\n", "more than once"),
+        ("[defaults]\n", "unknown section"),
+        ("not toml [", "not valid TOML"),
+    ],
+)
+def test_invalid_policy_files_fail_loudly(tmp_path, text, error):
+    with pytest.raises(PolicyError, match=error):
+        PolicySet.load([], policy_file(tmp_path, text))
+
+
+def test_missing_policy_file_fails(tmp_path):
+    with pytest.raises(PolicyError, match="cannot read POLICY_FILE"):
+        PolicySet.load([], str(tmp_path / "nope.toml"))
+
+
+def test_domains_match_subdomains_and_blocked_wins():
+    policy = Policy(allowed_domains=("example.com",), blocked_domains=("secret.example.com",))
+    assert policy.allows_url("https://docs.example.com/a")
+    assert not policy.allows_url("https://secret.example.com/")
+    assert not policy.allows_url("https://a.secret.example.com/")
+    assert not policy.allows_url("https://notexample.com/")
+
+
+# Rate limiting
+
+
+def test_rate_limiter_minute_window_and_daily_cap():
+    now, today = [0.0], [date(2026, 12, 9)]
+    limiter = RateLimiter(clock=lambda: now[0], today=lambda: today[0])
+    per_minute = Policy(name="a", requests_per_minute=2)
+    assert limiter.check(per_minute) is None and limiter.check(per_minute) is None
+    assert "2 requests per minute" in limiter.check(per_minute)
+    assert limiter.retry_after(per_minute) == 61
+    now[0] = 60.0
+    assert limiter.check(per_minute) is None
+
+    daily = Policy(name="b", daily_requests=1)
+    assert limiter.check(daily) is None
+    assert "daily limit of 1" in limiter.check(daily)
+    today[0] = date(2026, 12, 10)
+    assert limiter.check(daily) is None
+
+
+# REST enforcement
+
+
+def test_unknown_key_is_401_and_endpoint_not_allowed_is_403(tmp_path, hits):
+    with client(tmp_path, hits) as api:
+        assert api.post("/search", json={"query": "q"}).status_code == 401
+        resp = api.post(
+            "/extract", json={"urls": ["https://docs.example.com/"]}, headers=auth("k-search")
+        )
+    assert resp.status_code == 403
+    assert resp.json()["detail"]["error"] == "key 'search-only' is not allowed to use /extract"
+
+
+def test_rate_limit_is_429_with_retry_after(tmp_path, hits):
+    with client(tmp_path, hits) as api:
+        for _ in range(2):
+            assert (
+                api.post("/search", json={"query": "q"}, headers=auth("k-search")).status_code
+                == 200
+            )
+        resp = api.post("/search", json={"query": "q"}, headers=auth("k-search"))
+    assert resp.status_code == 429
+    assert int(resp.headers["Retry-After"]) > 0
+    assert "requests per minute" in resp.json()["detail"]["error"]
+
+
+def test_search_is_scoped_to_allowed_domains(tmp_path, hits):
+    with client(tmp_path, hits) as api:
+        resp = api.post("/search", json={"query": "usage"}, headers=auth("k-docs"))
+        assert resp.status_code == 200
+        assert {r["url"] for r in resp.json()["results"]} <= {
+            "https://docs.example.com/usage",
+            "https://docs.example.com/install",
+        }
+        outside = api.post(
+            "/search", json={"query": "q", "include_domains": ["other.org"]}, headers=auth("k-docs")
+        )
+        answer = api.post(
+            "/search", json={"query": "q", "include_answer": True}, headers=auth("k-docs")
+        )
+    assert outside.status_code == 403
+    assert answer.status_code == 403 and "include_answer" in answer.json()["detail"]["error"]
+
+
+def test_search_drops_blocked_domains(tmp_path, hits):
+    with client(tmp_path, hits, api_keys=["k-plain"]) as api:
+        resp = api.post("/search", json={"query": "something"}, headers=auth("k-plain"))
+    assert "https://other.org/x" not in {r["url"] for r in resp.json()["results"]}
+
+
+def test_extract_refuses_blocked_urls_and_redirects_out(tmp_path, hits):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/hop":
+            return httpx.Response(302, headers={"location": "https://other.org/x"})
+        return mock_transport().handle_request(request)
+
+    with client(tmp_path, hits, transport=httpx.MockTransport(handler)) as api:
+        resp = api.post(
+            "/extract",
+            json={
+                "urls": [
+                    "https://other.org/x",
+                    "https://docs.example.com/hop",
+                    "https://docs.example.com/install",
+                ]
+            },
+            headers=auth("k-docs"),
+        )
+    body = resp.json()
+    assert [r["url"] for r in body["results"]] == ["https://docs.example.com/install"]
+    assert {f["url"]: f["error"] for f in body["failed_results"]} == {
+        "https://other.org/x": BLOCKED,
+        "https://docs.example.com/hop": BLOCKED,  # the redirect target is outside the policy
+    }
+
+
+def test_crawl_and_map_stay_inside_policy(tmp_path, hits):
+    with client(tmp_path, hits, api_keys=["k-plain"]) as api:
+        blocked_start = api.post(
+            "/map", json={"url": "https://other.org/"}, headers=auth("k-plain")
+        )
+        mapped = api.post(
+            "/map",
+            json={"url": "https://docs.example.com/", "allow_external": True},
+            headers=auth("k-plain"),
+        )
+        crawled = api.post(
+            "/crawl", json={"url": "https://docs.example.com/", "limit": 10}, headers=auth("k-docs")
+        )
+    assert blocked_start.status_code == 403
+    assert "https://other.org/x" not in mapped.json()["results"]
+    assert len(crawled.json()["results"]) == 1  # max_crawl_pages = 1
+
+
+# MCP enforcement
+
+
+async def test_mcp_stdio_uses_default_policy(hits):
+    settings = Settings(allow_private_networks=True, _env_file=None)
+    fetcher = Fetcher(httpx.AsyncClient(transport=mock_transport()), settings)
+    svc = SearchService(FakeProvider(hits), fetcher, None)
+    policies = PolicySet(default=Policy(endpoints=frozenset({"search"})))
+    async with Client(build_mcp(lambda: svc, settings, policies)) as mcp:
+        result = await mcp.call_tool("siftdog_extract", {"urls": ["https://docs.example.com/"]})
+    assert result.is_error
+    assert "not allowed to use /extract" in result.content[0].text
+
+
+MCP_HEADERS = {"Accept": "application/json, text/event-stream"}
+
+
+def mcp_call(api: TestClient, key: str, tool: str, args: dict) -> str:
+    """Initialize an MCP session over HTTP with `key`, then call one tool; returns the body."""
+    headers = MCP_HEADERS | auth(key)
+    init = api.post(
+        "/mcp",
+        headers=headers,
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "test", "version": "0"},
+            },
+        },
+    )
+    session = (
+        {"mcp-session-id": init.headers["mcp-session-id"]}
+        if "mcp-session-id" in init.headers
+        else {}
+    )
+    api.post(
+        "/mcp",
+        headers=headers | session,
+        json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+    )
+    resp = api.post(
+        "/mcp",
+        headers=headers | session,
+        json={
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": tool, "arguments": args},
+        },
+    )
+    return resp.text
+
+
+def test_mcp_http_applies_the_callers_key_policy(tmp_path, hits):
+    with TestClient(client(tmp_path, hits).app, base_url="http://localhost:8000") as api:
+        refused = mcp_call(
+            api, "k-search", "siftdog_extract", {"urls": ["https://docs.example.com/"]}
+        )
+        allowed = mcp_call(
+            api, "k-docs", "siftdog_extract", {"urls": ["https://docs.example.com/install"]}
+        )
+    assert "not allowed to use /extract" in refused
+    assert "Installation" in allowed

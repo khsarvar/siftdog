@@ -52,7 +52,7 @@ siftdog = "siftdog.__main__:main"
 packages = ["src/siftdog"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src/siftdog", "tests", "README.md", "LICENSE", "pyproject.toml"]
+include = ["src/siftdog", "tests", "README.md", "LICENSE", "pyproject.toml", "policy.example.toml"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

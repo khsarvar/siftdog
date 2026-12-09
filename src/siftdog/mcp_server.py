@@ -9,6 +9,7 @@ from collections.abc import Callable
 from typing import Annotated, Literal
 
 from mcp.server import MCPServer
+from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
@@ -18,6 +19,7 @@ from . import __version__
 from .config import Settings
 from .models import CrawlRequest, ExtractRequest, ExtractResult, MapRequest, SearchRequest
 from .operations import OperationError, run_crawl, run_extract, run_map, run_search
+from .policy import Policy, PolicySet
 from .search import SearchService
 
 # Per-page content cap for tool output, so one long page can't flood the model's context.
@@ -58,7 +60,22 @@ def transport_security(settings: Settings) -> TransportSecuritySettings:
     return TransportSecuritySettings(allowed_hosts=hosts, allowed_origins=origins)
 
 
-def build_mcp(get_service: Callable[[], SearchService], settings: Settings) -> MCPServer:
+def build_mcp(
+    get_service: Callable[[], SearchService], settings: Settings, policies: PolicySet | None = None
+) -> MCPServer:
+    policies = policies or PolicySet.load(settings.api_keys, settings.policy_file)
+
+    def policy_for(ctx: Context) -> Policy:
+        """Over HTTP, RequireApiKey put the caller's policy in the request state. Over stdio
+        there is no request and no key: the local user gets the [default] policy."""
+        request = ctx.request_context.request
+        if request is None:
+            return policies.default
+        policy = getattr(getattr(request, "state", None), "siftdog_policy", None)
+        if not isinstance(policy, Policy):
+            raise ToolError("Unauthorized: no API key policy for this request")  # fail closed
+        return policy
+
     mcp = MCPServer(
         name="siftdog",
         title="Siftdog",
@@ -92,6 +109,7 @@ def build_mcp(get_service: Callable[[], SearchService], settings: Settings) -> M
             list[str] | None, Field(description="Never return results from these domains.")
         ] = None,
         max_chars: MaxChars = DEFAULT_MAX_CHARS,
+        ctx: Context = None,
     ) -> str:
         """Search the web and return ranked results with titles, URLs and relevant content.
 
@@ -107,7 +125,7 @@ def build_mcp(get_service: Callable[[], SearchService], settings: Settings) -> M
             exclude_domains=exclude_domains or [],
         )
         try:
-            resp = await run_search(get_service(), req)
+            resp = await run_search(get_service(), req, policy_for(ctx))
         except OperationError as e:
             raise ToolError(e.message) from e
         if not resp.results:
@@ -130,12 +148,15 @@ def build_mcp(get_service: Callable[[], SearchService], settings: Settings) -> M
             Literal["markdown", "text"], Field(description="Output format of page content.")
         ] = "markdown",
         max_chars: MaxChars = DEFAULT_MAX_CHARS,
+        ctx: Context = None,
     ) -> str:
         """Fetch web pages and return their main content as clean markdown or text.
 
         Use this when you already have the URLs, for example from siftdog_search results."""
         try:
-            resp = await run_extract(get_service(), ExtractRequest(urls=urls, format=format))
+            resp = await run_extract(
+                get_service(), ExtractRequest(urls=urls, format=format), policy_for(ctx)
+            )
         except OperationError as e:
             raise ToolError(e.message) from e
         parts = [_pages(resp.results, max_chars)] if resp.results else []
@@ -157,6 +178,7 @@ def build_mcp(get_service: Callable[[], SearchService], settings: Settings) -> M
             bool, Field(description="Follow links to other domains.")
         ] = False,
         max_chars: MaxChars = DEFAULT_MAX_CHARS,
+        ctx: Context = None,
     ) -> str:
         """Crawl a website from a starting URL and return the content of the pages found.
 
@@ -171,7 +193,7 @@ def build_mcp(get_service: Callable[[], SearchService], settings: Settings) -> M
             allow_external=allow_external,
         )
         try:
-            resp = await run_crawl(get_service(), settings, req)
+            resp = await run_crawl(get_service(), settings, req, policy_for(ctx))
         except OperationError as e:
             raise ToolError(e.message) from e
         if not resp.results:
@@ -188,6 +210,7 @@ def build_mcp(get_service: Callable[[], SearchService], settings: Settings) -> M
         limit: Annotated[int, Field(ge=1, le=200, description="Maximum URLs to return.")] = 50,
         select_paths: PathPatterns = None,
         exclude_paths: PathPatterns = None,
+        ctx: Context = None,
     ) -> str:
         """List the URLs of a website without fetching their content.
 
@@ -200,7 +223,7 @@ def build_mcp(get_service: Callable[[], SearchService], settings: Settings) -> M
             exclude_paths=exclude_paths or [],
         )
         try:
-            resp = await run_map(get_service(), settings, req)
+            resp = await run_map(get_service(), settings, req, policy_for(ctx))
         except OperationError as e:
             raise ToolError(e.message) from e
         urls = "\n".join(f"- {u}" for u in resp.results)

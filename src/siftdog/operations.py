@@ -1,8 +1,8 @@
 """Endpoint logic shared by the REST API (app.py) and the MCP tools (mcp_server.py).
 
-Each operation takes a request model and returns the Tavily-shaped response model. Failures
-the caller should see are raised as OperationError(status, message); REST maps them to
-HTTPException and MCP to tool errors.
+Each operation takes a request model and the caller's Policy, and returns the Tavily-shaped
+response model. Failures the caller should see are raised as OperationError(status, message);
+REST maps them to HTTPException and MCP to tool errors.
 """
 
 import asyncio
@@ -11,9 +11,9 @@ import time
 
 from .answer import AnswerError
 from .config import Settings
-from .crawl import traverse
+from .crawl import normalize_start_url, traverse
 from .extract import extract
-from .fetch import FetchError
+from .fetch import BLOCKED, FetchError
 from .models import (
     CrawlRequest,
     CrawlResponse,
@@ -26,23 +26,57 @@ from .models import (
     SearchRequest,
     SearchResponse,
 )
+from .policy import UNRESTRICTED, Policy, domain_in
 from .providers import ProviderError
 from .search import SearchService
 
 
 class OperationError(Exception):
-    def __init__(self, status: int, message: str):
+    def __init__(self, status: int, message: str, headers: dict[str, str] | None = None):
         super().__init__(message)
         self.status = status
         self.message = message
+        self.headers = headers
 
 
-async def run_search(service: SearchService, req: SearchRequest) -> SearchResponse:
+def admit(service: SearchService, policy: Policy, endpoint: str) -> None:
+    """Endpoint permission, then rate limits (a refused request doesn't count)."""
+    if endpoint not in policy.endpoints:
+        raise OperationError(403, f"key '{policy.name}' is not allowed to use /{endpoint}")
+    if reason := service.limiter.check(policy):
+        retry = str(service.limiter.retry_after(policy))
+        raise OperationError(429, f"key '{policy.name}': {reason}", {"Retry-After": retry})
+
+
+def scope_search(req: SearchRequest, policy: Policy) -> SearchRequest:
+    """Narrow a search to the policy's domains: include_domains is intersected with the
+    allowed domains (or set to them), and blocked domains are added to exclude_domains."""
+    include = req.include_domains
+    if policy.allowed_domains:
+        if include:
+            include = [d for d in include if domain_in(d.strip(), policy.allowed_domains)]
+            if not include:
+                raise OperationError(
+                    403, f"include_domains are outside the domains key '{policy.name}' may reach"
+                )
+        else:
+            include = list(policy.allowed_domains)
+    exclude = [*req.exclude_domains, *policy.blocked_domains]
+    return req.model_copy(update={"include_domains": include, "exclude_domains": exclude})
+
+
+async def run_search(
+    service: SearchService, req: SearchRequest, policy: Policy = UNRESTRICTED
+) -> SearchResponse:
     start = time.perf_counter()
+    admit(service, policy, "search")
     if req.include_answer and service.answerer is None:
         raise OperationError(400, "include_answer is disabled on this server")
+    if req.include_answer and not policy.allow_answers:
+        raise OperationError(403, f"key '{policy.name}' is not allowed to use include_answer")
+    req = scope_search(req, policy)
     try:
-        results, images = await service.search(req)
+        results, images = await service.search(req, policy)
     except ProviderError as e:
         raise OperationError(502, str(e)) from e
 
@@ -63,15 +97,20 @@ async def run_search(service: SearchService, req: SearchRequest) -> SearchRespon
     )
 
 
-async def run_extract(service: SearchService, req: ExtractRequest) -> ExtractResponse:
+async def run_extract(
+    service: SearchService, req: ExtractRequest, policy: Policy = UNRESTRICTED
+) -> ExtractResponse:
     start = time.perf_counter()
     urls = [req.urls] if isinstance(req.urls, str) else req.urls
     if not urls or len(urls) > 20:
         raise OperationError(400, "provide between 1 and 20 urls")
+    admit(service, policy, "extract")
 
     async def one(url: str) -> ExtractResult | FailedResult:
+        if not policy.allows_url(url):
+            return FailedResult(url=url, error=BLOCKED)
         try:
-            page = await service.fetcher.fetch(url)
+            page = await service.fetcher.fetch(url, allow=policy.allows_url)
         except FetchError as e:
             return FailedResult(url=url, error=str(e))
         doc = await asyncio.to_thread(
@@ -91,9 +130,20 @@ async def run_extract(service: SearchService, req: ExtractRequest) -> ExtractRes
     )
 
 
-async def run_crawl(service: SearchService, settings: Settings, req: CrawlRequest) -> CrawlResponse:
+def scope_traversal(
+    service: SearchService, settings: Settings, req: MapRequest, policy: Policy, endpoint: str
+) -> None:
+    admit(service, policy, endpoint)
+    if not policy.allows_url(normalize_start_url(req.url)):
+        raise OperationError(403, f"{req.url} is outside the domains key '{policy.name}' may reach")
+    req.limit = min(req.limit, settings.crawl_max_limit, policy.max_crawl_pages or req.limit)
+
+
+async def run_crawl(
+    service: SearchService, settings: Settings, req: CrawlRequest, policy: Policy = UNRESTRICTED
+) -> CrawlResponse:
     start = time.perf_counter()
-    req.limit = min(req.limit, settings.crawl_max_limit)
+    scope_traversal(service, settings, req, policy, "crawl")
     try:
         base_url, _, docs = await traverse(
             req,
@@ -101,6 +151,7 @@ async def run_crawl(service: SearchService, settings: Settings, req: CrawlReques
             fetch_leaves=True,
             fmt=req.format,
             advanced=req.extract_depth == "advanced",
+            allow=policy.allows_url,
         )
     except re.error as e:
         raise OperationError(400, f"invalid path/domain regex: {e}") from e
@@ -117,11 +168,15 @@ async def run_crawl(service: SearchService, settings: Settings, req: CrawlReques
     )
 
 
-async def run_map(service: SearchService, settings: Settings, req: MapRequest) -> MapResponse:
+async def run_map(
+    service: SearchService, settings: Settings, req: MapRequest, policy: Policy = UNRESTRICTED
+) -> MapResponse:
     start = time.perf_counter()
-    req.limit = min(req.limit, settings.crawl_max_limit)
+    scope_traversal(service, settings, req, policy, "map")
     try:
-        base_url, urls, _ = await traverse(req, service.fetcher, fetch_leaves=False)
+        base_url, urls, _ = await traverse(
+            req, service.fetcher, fetch_leaves=False, allow=policy.allows_url
+        )
     except re.error as e:
         raise OperationError(400, f"invalid path/domain regex: {e}") from e
     return MapResponse(

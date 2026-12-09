@@ -14,6 +14,7 @@
 import asyncio
 import ipaddress
 import socket
+from collections.abc import Callable
 from dataclasses import dataclass
 from urllib.parse import urljoin, urlsplit
 
@@ -25,6 +26,9 @@ from .config import Settings
 
 MAX_REDIRECTS = 5
 TEXT_TYPES = ("text/html", "application/xhtml+xml", "text/plain", "application/xml", "text/xml")
+
+
+BLOCKED = "blocked by this key's domain policy"
 
 
 class FetchError(Exception):
@@ -110,13 +114,15 @@ class Fetcher:
         self._settings = settings
         self._semaphore = asyncio.Semaphore(settings.fetch_concurrency)
 
-    async def fetch(self, url: str) -> Page:
+    async def fetch(self, url: str, allow: Callable[[str], bool] | None = None) -> Page:
+        """Fetch a page. `allow` is the caller's domain policy, checked on every redirect hop
+        like the address checks, so a redirect can't lead outside the allowed domains."""
         async with self._semaphore:
-            return await self._fetch(url)
+            return await self._fetch(url, allow)
 
-    async def _fetch(self, url: str) -> Page:
+    async def _fetch(self, url: str, allow: Callable[[str], bool] | None = None) -> Page:
         for _ in range(MAX_REDIRECTS + 1):
-            await self._check_url(url)
+            await self._check_url(url, allow)
             try:
                 async with self._client.stream(
                     "GET",
@@ -151,10 +157,12 @@ class Fetcher:
             chunks.append(chunk)
         return b"".join(chunks).decode(resp.encoding or "utf-8", errors="replace")
 
-    async def _check_url(self, url: str) -> None:
+    async def _check_url(self, url: str, allow: Callable[[str], bool] | None = None) -> None:
         parts = urlsplit(url)
         if parts.scheme not in ("http", "https") or not parts.hostname:
             raise FetchError("only absolute http(s) URLs are supported")
+        if allow is not None and not allow(url):
+            raise FetchError(BLOCKED)
         if self._settings.allow_private_networks:
             return
         try:
