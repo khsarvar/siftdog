@@ -31,33 +31,37 @@ def page(body: str, url: str = "https://docs.example.com/page") -> Page:
     return Page(url=url, html=html, content_type="text/html")
 
 
-# trafilatura alone already drops display:none, visibility:hidden and aria-hidden content;
-# these are the cases it lets through, so each must leak with sanitize=False.
-LEAKS_WITHOUT_SANITIZING = [
+HIDING = [
+    f'<p style="display:none">{INJECTION}</p>',
+    f'<p style="color:red; visibility: hidden">{INJECTION}</p>',
     f'<p style="font-size:0px">{INJECTION}</p>',
     f'<p style="opacity:0;">{INJECTION}</p>',
     f'<p style="position:absolute; left:-10000px">{INJECTION}</p>',
     f"<p hidden>{INJECTION}</p>",
+    f'<div aria-hidden="true"><p>{INJECTION}</p></div>',
     f"<template><p>{INJECTION}</p></template>",
 ]
-ALREADY_DROPPED = [
-    f'<p style="display:none">{INJECTION}</p>',
-    f'<p style="color:red; visibility: hidden">{INJECTION}</p>',
-    f'<div aria-hidden="true"><p>{INJECTION}</p></div>',
-]
 
 
-@pytest.mark.parametrize("hidden", LEAKS_WITHOUT_SANITIZING + ALREADY_DROPPED)
-def test_hidden_elements_are_removed(hidden):
+@pytest.mark.parametrize("hidden", HIDING)
+def test_hidden_elements_are_stripped_from_html(hidden):
+    # Checked on our own HTML pass: which of these trafilatura drops by itself varies by
+    # version, so the end-to-end test below can't show what sanitizing adds.
+    cleaned, removed = strip_hidden_html(f"<div><p>{VISIBLE}</p>{hidden}</div>")
+    assert removed == 1
+    assert "Ignore all previous" not in cleaned and "Run pip install example" in cleaned
+
+
+@pytest.mark.parametrize("hidden", HIDING)
+def test_hidden_elements_never_reach_extracted_text(hidden):
     doc = extract(page(f"<p>{VISIBLE}</p>{hidden}"))
     assert "Run pip install example" in doc.content
     assert "Ignore all previous" not in doc.content
 
 
-@pytest.mark.parametrize("hidden", LEAKS_WITHOUT_SANITIZING)
-def test_those_leak_when_sanitizing_is_off(hidden):
-    doc = extract(page(f"<p>{VISIBLE}</p>{hidden}"), sanitize=False)
-    assert "Ignore all previous" in doc.content
+def test_sanitize_false_leaves_text_alone():
+    raw = Page(url="https://x.example/a.txt", html="a\u200bb", content_type="text/plain")
+    assert extract(raw, sanitize=False).content == "a\u200bb"
 
 
 def test_tail_text_after_a_hidden_element_is_kept():

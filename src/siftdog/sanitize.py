@@ -5,9 +5,8 @@ element styled `display:none`, shrunk to zero size, pushed off-screen, or writte
 Unicode (zero-width characters, bidi controls, or "tag" characters that encode ASCII invisibly).
 A person reading the page never sees them; a model reading the extracted text does.
 
-trafilatura already drops some hidden markup (display:none, visibility:hidden, aria-hidden)
-during extraction; this catches what it lets through (the `hidden` attribute, `<template>`,
-zero opacity or font size, off-screen offsets) and invisible characters, which it keeps.
+trafilatura drops some hidden markup by itself (display:none, visibility:hidden, aria-hidden,
+and in recent versions <template>), but not all of it; this pass doesn't depend on which.
 
 What this does, on by default (SANITIZE_CONTENT=false turns it off):
 - drops HTML elements hidden by the `hidden` attribute, `aria-hidden="true"`, `<template>`,
