@@ -22,6 +22,7 @@ import anyio
 import httpcore
 import httpx
 
+from .audit import note_fetch
 from .config import Settings
 
 MAX_REDIRECTS = 5
@@ -118,7 +119,14 @@ class Fetcher:
         """Fetch a page. `allow` is the caller's domain policy, checked on every redirect hop
         like the address checks, so a redirect can't lead outside the allowed domains."""
         async with self._semaphore:
-            return await self._fetch(url, allow)
+            try:
+                page = await self._fetch(url, allow)
+            except FetchError as e:
+                outcome = "blocked" if str(e) == BLOCKED else "error"
+                note_fetch(url, outcome=outcome, error=str(e))
+                raise
+            note_fetch(url, outcome="ok", final_url=page.url)
+            return page
 
     async def _fetch(self, url: str, allow: Callable[[str], bool] | None = None) -> Page:
         for _ in range(MAX_REDIRECTS + 1):

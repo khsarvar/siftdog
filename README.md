@@ -295,10 +295,39 @@ daily_requests = 2000
 With Docker, mount the file and set the variable, e.g. `-v ./policy.toml:/policy.toml:ro -e
 POLICY_FILE=/policy.toml`.
 
+## Audit log
+
+Set `AUDIT_LOG` to a file path (or `-` for stdout, `stderr`) to record every search, extract,
+crawl and map, from REST and MCP, as one JSON line:
+
+```json
+{"time": "2026-12-09T14:02:11.408Z", "event": "extract", "key": "docs-agent",
+ "urls": ["https://docs.python.org/3/whatsnew/3.14.html", "https://internal.example.com/"],
+ "results": ["https://docs.python.org/3/whatsnew/3.14.html"],
+ "failed": [{"url": "https://internal.example.com/", "error": "blocked by this key's domain policy"}],
+ "fetches": [{"url": "https://docs.python.org/3/whatsnew/3.14.html", "outcome": "ok"}],
+ "outcome": "ok", "status": 200, "duration_ms": 412}
+```
+
+- `key` is the key's name from the [policy file](#per-key-policy) (`api-key-1`, ... for
+  `API_KEYS`, `anonymous` with auth off), never the key itself.
+- `fetches` lists every page the server requested for the call, with `final_url` after
+  redirects and `outcome` `ok`, `blocked` or `error`.
+- Search records include the query and the effective `include_domains` / `exclude_domains`;
+  set `AUDIT_LOG_QUERIES=false` to leave query text out.
+- Refused requests are recorded too: `outcome: "refused"` with the status (`401`, `403`,
+  `429`) and reason. Requests with a missing or invalid key are logged with `key: null`.
+- The file is reopened for each record, so logrotate works without restarting. A failed write
+  is reported in the server log and doesn't fail the request.
+- `siftdog mcp` (stdio) writes `-` to stderr, since stdout carries the MCP protocol.
+
+The application log stays free of queries and keys; only the audit log has them.
+
 ## Configuration
 
-Environment variables (see `.env.example`): `API_KEYS`, `POLICY_FILE`, `SEARCH_PROVIDERS`,
-`SEARXNG_URL`, `BRAVE_API_KEY`, `EXA_API_KEY`, `PARALLEL_API_KEY`, `TAVILY_API_KEY`, `ANSWER_ENABLED`,
+Environment variables (see `.env.example`): `API_KEYS`, `POLICY_FILE`, `AUDIT_LOG`,
+`AUDIT_LOG_QUERIES`, `SEARCH_PROVIDERS`, `SEARXNG_URL`, `BRAVE_API_KEY`, `EXA_API_KEY`,
+`PARALLEL_API_KEY`, `TAVILY_API_KEY`, `ANSWER_ENABLED`,
 `ANSWER_MODEL`, `ANSWER_EFFORT`, `FETCH_TIMEOUT`, `FETCH_CONCURRENCY`, `FETCH_MAX_BYTES`,
 `ALLOW_PRIVATE_NETWORKS`, `CRAWL_MAX_LIMIT`, `MCP_ALLOWED_HOSTS`.
 

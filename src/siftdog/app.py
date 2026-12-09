@@ -1,5 +1,5 @@
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from urllib.parse import parse_qs
 
@@ -12,6 +12,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from . import __version__
 from .answer import AnswerGenerator
+from .audit import AuditLog
 from .config import Settings, get_settings
 from .fetch import Fetcher, public_only_transport
 from .mcp_server import build_mcp, transport_security
@@ -55,6 +56,7 @@ async def service_context(settings: Settings) -> AsyncIterator[SearchService]:
             ),
             fetcher=Fetcher(fetch_client, settings),
             answerer=AnswerGenerator(settings) if settings.answer_enabled else None,
+            audit=AuditLog.from_settings(settings),
         )
 
 
@@ -66,14 +68,17 @@ class RequireApiKey:
     Accepts `Authorization: Bearer <key>` or, for clients that can't set headers, `?api_key=`.
     Puts the caller's Policy in the request state, where the MCP tools read it."""
 
-    def __init__(self, app: ASGIApp, policies: PolicySet):
+    def __init__(self, app: ASGIApp, policies: PolicySet, get_audit: Callable[[], AuditLog | None]):
         self.app = app
         self.policies = policies
+        self.get_audit = get_audit
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http":
             policy = self.policies.resolve(self._key(scope))
             if policy is None:
+                if audit := self.get_audit():
+                    audit.refusal("mcp", 401, UNAUTHORIZED)
                 response = JSONResponse({"detail": {"error": UNAUTHORIZED}}, status_code=401)
                 await response(scope, receive, send)
                 return
@@ -109,14 +114,23 @@ def create_app(settings: Settings | None = None, service: SearchService | None =
                     yield
 
     app = FastAPI(title="siftdog", version=__version__, lifespan=lifespan)
-    app.router.routes.append(Route("/mcp", RequireApiKey(mcp_http, policies)))
+
+    def current_audit() -> AuditLog | None:
+        service = getattr(app.state, "service", None)
+        return service.audit if service is not None else None
+
+    app.router.routes.append(Route("/mcp", RequireApiKey(mcp_http, policies, current_audit)))
 
     def svc(request: Request) -> SearchService:
         return request.app.state.service
 
-    def authorize(body: ApiRequest, creds: HTTPAuthorizationCredentials | None) -> Policy:
+    def authorize(
+        body: ApiRequest, creds: HTTPAuthorizationCredentials | None, event: str
+    ) -> Policy:
         policy = policies.resolve(creds.credentials if creds else body.api_key)
         if policy is None:
+            if audit := current_audit():
+                audit.refusal(event, 401, UNAUTHORIZED)
             raise HTTPException(401, detail={"error": UNAUTHORIZED})
         return policy
 
@@ -133,7 +147,7 @@ def create_app(settings: Settings | None = None, service: SearchService | None =
         creds: HTTPAuthorizationCredentials | None = Depends(bearer),
         service: SearchService = Depends(svc),
     ) -> SearchResponse:
-        policy = authorize(req, creds)
+        policy = authorize(req, creds, "search")
         try:
             return await run_search(service, req, policy)
         except OperationError as e:
@@ -145,7 +159,7 @@ def create_app(settings: Settings | None = None, service: SearchService | None =
         creds: HTTPAuthorizationCredentials | None = Depends(bearer),
         service: SearchService = Depends(svc),
     ) -> ExtractResponse:
-        policy = authorize(req, creds)
+        policy = authorize(req, creds, "extract")
         try:
             return await run_extract(service, req, policy)
         except OperationError as e:
@@ -157,7 +171,7 @@ def create_app(settings: Settings | None = None, service: SearchService | None =
         creds: HTTPAuthorizationCredentials | None = Depends(bearer),
         service: SearchService = Depends(svc),
     ) -> CrawlResponse:
-        policy = authorize(req, creds)
+        policy = authorize(req, creds, "crawl")
         try:
             return await run_crawl(service, settings, req, policy)
         except OperationError as e:
@@ -169,7 +183,7 @@ def create_app(settings: Settings | None = None, service: SearchService | None =
         creds: HTTPAuthorizationCredentials | None = Depends(bearer),
         service: SearchService = Depends(svc),
     ) -> MapResponse:
-        policy = authorize(req, creds)
+        policy = authorize(req, creds, "map")
         try:
             return await run_map(service, settings, req, policy)
         except OperationError as e:

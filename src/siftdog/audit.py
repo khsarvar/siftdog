@@ -1,0 +1,123 @@
+"""Audit log: one JSON line per API or MCP operation, recording who asked (the key's policy
+name, never the key), what they asked for, every URL the server fetched on their behalf,
+what came back, and whether the request was refused.
+
+Enabled with AUDIT_LOG: a file path (appended; safe with logrotate, since the file is reopened
+for every record), "-" for stdout or "stderr", so a log shipper or OpenTelemetry collector can
+pick it up. `siftdog mcp` sends "-" to stderr, since stdout carries the MCP protocol there.
+AUDIT_LOG_QUERIES=false leaves search query text out of the records.
+
+The audit log is separate from the application log, which never contains queries or keys.
+A failed write is reported on the application log and does not fail the request.
+"""
+
+import json
+import logging
+import sys
+import threading
+import time
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
+from datetime import UTC, datetime
+from typing import Any
+
+log = logging.getLogger(__name__)
+
+# Fetches made while an operation runs. asyncio tasks copy the context but share this list,
+# so fetches from gathered tasks land in the operation's record.
+_fetches: ContextVar[list[dict] | None] = ContextVar("siftdog_audit_fetches", default=None)
+
+REFUSED = {401, 403, 429}
+
+
+def note_fetch(url: str, *, outcome: str, final_url: str | None = None, error: str | None = None):
+    """Called by Fetcher for every page fetch attempt; a no-op outside an audited operation."""
+    fetches = _fetches.get()
+    if fetches is None:
+        return
+    entry: dict[str, Any] = {"url": url, "outcome": outcome}
+    if final_url and final_url != url:
+        entry["final_url"] = final_url
+    if error:
+        entry["error"] = error
+    fetches.append(entry)
+
+
+class AuditLog:
+    def __init__(self, path: str, include_queries: bool = True):
+        self.path = path
+        self.include_queries = include_queries
+        self._lock = threading.Lock()
+
+    @classmethod
+    def from_settings(cls, settings) -> "AuditLog | None":
+        if not settings.audit_log:
+            return None
+        return cls(settings.audit_log, settings.audit_log_queries)
+
+    def write(self, record: dict[str, Any]) -> None:
+        line = json.dumps(record, ensure_ascii=False, default=str) + "\n"
+        with self._lock:
+            try:
+                if self.path in ("-", "stderr"):
+                    stream = sys.stdout if self.path == "-" else sys.stderr
+                    stream.write(line)
+                    stream.flush()
+                else:
+                    with open(self.path, "a", encoding="utf-8") as f:
+                        f.write(line)
+            except OSError as e:
+                log.error("audit log write failed: %s", e.strerror or type(e).__name__)
+
+    def refusal(self, event: str, status: int, error: str) -> None:
+        """A request refused before any operation ran (unknown or missing key)."""
+        self.write(
+            {
+                "time": _now(),
+                "event": event,
+                "key": None,
+                "outcome": "refused",
+                "status": status,
+                "error": error,
+            }
+        )
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+@asynccontextmanager
+async def audited(
+    audit: AuditLog | None, event: str, key: str, **fields: Any
+) -> AsyncIterator[dict[str, Any]]:
+    """Collect one operation's audit record. The body adds result fields to the yielded dict;
+    exceptions carrying a `status` (OperationError) are recorded as refused or error."""
+    if audit is not None and not audit.include_queries:
+        fields.pop("query", None)
+    record: dict[str, Any] = {"time": _now(), "event": event, "key": key, **fields}
+    fetches: list[dict] = []
+    token = _fetches.set(fetches)
+    start = time.perf_counter()
+    try:
+        yield record
+        record.update(outcome="ok", status=200)
+    except Exception as e:
+        status = getattr(e, "status", 500)
+        record.update(
+            outcome="refused" if status in REFUSED else "error",
+            status=status,
+            error=getattr(e, "message", None) or type(e).__name__,
+        )
+        raise
+    finally:
+        _fetches.reset(token)
+        record["fetches"] = fetches
+        record["duration_ms"] = round((time.perf_counter() - start) * 1000)
+        if audit is not None:
+            audit.write(record)
+
+
+def urls(items: Sequence[Any]) -> list[str]:
+    return [item.url for item in items]

@@ -12,6 +12,9 @@ from .mcp_server import build_mcp
 def run_mcp_stdio() -> None:
     """Serve the MCP tools over stdin/stdout for local MCP clients (Claude Desktop, Cursor, ...)."""
     settings = get_settings()
+    if settings.audit_log == "-":
+        # stdout carries the MCP protocol here; audit lines would corrupt it.
+        settings = settings.model_copy(update={"audit_log": "stderr"})
     holder = {}
     mcp = build_mcp(lambda: holder["service"], settings)
 
