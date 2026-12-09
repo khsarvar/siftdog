@@ -27,6 +27,7 @@ from .models import (
     SearchResponse,
 )
 from .operations import OperationError, run_crawl, run_extract, run_map, run_search
+from .policy import Policy, PolicySet
 from .providers import build_provider
 from .search import SearchService
 
@@ -57,19 +58,26 @@ async def service_context(settings: Settings) -> AsyncIterator[SearchService]:
         )
 
 
-class RequireApiKey:
-    """ASGI wrapper enforcing API_KEYS on the MCP endpoint, like `authorize` does for REST.
-    Accepts `Authorization: Bearer <key>` or, for clients that can't set headers, `?api_key=`."""
+POLICY_STATE = "siftdog_policy"
 
-    def __init__(self, app: ASGIApp, api_keys: list[str]):
+
+class RequireApiKey:
+    """ASGI wrapper enforcing API keys on the MCP endpoint, like `authorize` does for REST.
+    Accepts `Authorization: Bearer <key>` or, for clients that can't set headers, `?api_key=`.
+    Puts the caller's Policy in the request state, where the MCP tools read it."""
+
+    def __init__(self, app: ASGIApp, policies: PolicySet):
         self.app = app
-        self.api_keys = api_keys
+        self.policies = policies
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] == "http" and self.api_keys and self._key(scope) not in self.api_keys:
-            response = JSONResponse({"detail": {"error": UNAUTHORIZED}}, status_code=401)
-            await response(scope, receive, send)
-            return
+        if scope["type"] == "http":
+            policy = self.policies.resolve(self._key(scope))
+            if policy is None:
+                response = JSONResponse({"detail": {"error": UNAUTHORIZED}}, status_code=401)
+                await response(scope, receive, send)
+                return
+            scope.setdefault("state", {})[POLICY_STATE] = policy
         await self.app(scope, receive, send)
 
     @staticmethod
@@ -83,8 +91,10 @@ class RequireApiKey:
 def create_app(settings: Settings | None = None, service: SearchService | None = None) -> FastAPI:
     """Build the app. Tests inject `service` (with fake provider/fetcher) to stay offline."""
     settings = settings or get_settings()
+    # Loaded here so an invalid POLICY_FILE stops the server before it serves anything.
+    policies = PolicySet.load(settings.api_keys, settings.policy_file)
 
-    mcp = build_mcp(lambda: app.state.service, settings)
+    mcp = build_mcp(lambda: app.state.service, settings, policies)
     mcp_http = mcp.streamable_http_app(transport_security=transport_security(settings))
 
     @asynccontextmanager
@@ -99,20 +109,19 @@ def create_app(settings: Settings | None = None, service: SearchService | None =
                     yield
 
     app = FastAPI(title="siftdog", version=__version__, lifespan=lifespan)
-    app.router.routes.append(Route("/mcp", RequireApiKey(mcp_http, settings.api_keys)))
+    app.router.routes.append(Route("/mcp", RequireApiKey(mcp_http, policies)))
 
     def svc(request: Request) -> SearchService:
         return request.app.state.service
 
-    def authorize(body: ApiRequest, creds: HTTPAuthorizationCredentials | None) -> None:
-        if not settings.api_keys:
-            return
-        key = creds.credentials if creds else body.api_key
-        if key not in settings.api_keys:
+    def authorize(body: ApiRequest, creds: HTTPAuthorizationCredentials | None) -> Policy:
+        policy = policies.resolve(creds.credentials if creds else body.api_key)
+        if policy is None:
             raise HTTPException(401, detail={"error": UNAUTHORIZED})
+        return policy
 
     def failed(e: OperationError) -> HTTPException:
-        return HTTPException(e.status, detail={"error": e.message})
+        return HTTPException(e.status, detail={"error": e.message}, headers=e.headers)
 
     @app.get("/health")
     async def health() -> dict:
@@ -124,9 +133,9 @@ def create_app(settings: Settings | None = None, service: SearchService | None =
         creds: HTTPAuthorizationCredentials | None = Depends(bearer),
         service: SearchService = Depends(svc),
     ) -> SearchResponse:
-        authorize(req, creds)
+        policy = authorize(req, creds)
         try:
-            return await run_search(service, req)
+            return await run_search(service, req, policy)
         except OperationError as e:
             raise failed(e) from e
 
@@ -136,9 +145,9 @@ def create_app(settings: Settings | None = None, service: SearchService | None =
         creds: HTTPAuthorizationCredentials | None = Depends(bearer),
         service: SearchService = Depends(svc),
     ) -> ExtractResponse:
-        authorize(req, creds)
+        policy = authorize(req, creds)
         try:
-            return await run_extract(service, req)
+            return await run_extract(service, req, policy)
         except OperationError as e:
             raise failed(e) from e
 
@@ -148,9 +157,9 @@ def create_app(settings: Settings | None = None, service: SearchService | None =
         creds: HTTPAuthorizationCredentials | None = Depends(bearer),
         service: SearchService = Depends(svc),
     ) -> CrawlResponse:
-        authorize(req, creds)
+        policy = authorize(req, creds)
         try:
-            return await run_crawl(service, settings, req)
+            return await run_crawl(service, settings, req, policy)
         except OperationError as e:
             raise failed(e) from e
 
@@ -160,9 +169,9 @@ def create_app(settings: Settings | None = None, service: SearchService | None =
         creds: HTTPAuthorizationCredentials | None = Depends(bearer),
         service: SearchService = Depends(svc),
     ) -> MapResponse:
-        authorize(req, creds)
+        policy = authorize(req, creds)
         try:
-            return await run_map(service, settings, req)
+            return await run_map(service, settings, req, policy)
         except OperationError as e:
             raise failed(e) from e
 

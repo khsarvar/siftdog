@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+from collections.abc import Callable
 from urllib.parse import urlsplit
 
 from .extract import Document, extract
@@ -49,13 +50,15 @@ async def traverse(
     fetch_leaves: bool,
     fmt: str = "markdown",
     advanced: bool = False,
+    allow: Callable[[str], bool] | None = None,
 ) -> tuple[str, list[str], list[Document]]:
     """Breadth-first crawl from req.url up to max_depth link hops, following at most
     max_breadth new links per page. Filters apply to discovered links; the start URL is
     always fetched.
 
     Returns (base_url, discovered_urls, documents). With fetch_leaves=False (/map) pages at
-    max_depth are listed but never fetched, since only their URLs are needed."""
+    max_depth are listed but never fetched, since only their URLs are needed. `allow` is the
+    caller's domain policy: links outside it are neither listed nor fetched."""
     base_url = normalize_start_url(req.url)
     url_filter = _UrlFilter(req, (urlsplit(base_url).hostname or "").removeprefix("www."))
     discovered = [base_url]
@@ -71,7 +74,9 @@ async def traverse(
         if not fetch_leaves and (depth == req.max_depth or len(discovered) >= req.limit):
             break
         batch = frontier[: req.limit - len(docs)]
-        fetched = await asyncio.gather(*(_fetch_doc(fetcher, u, fmt, advanced) for u in batch))
+        fetched = await asyncio.gather(
+            *(_fetch_doc(fetcher, u, fmt, advanced, allow) for u in batch)
+        )
         next_frontier: list[str] = []
         for doc in fetched:
             if doc is None:
@@ -80,7 +85,11 @@ async def traverse(
             seen.add(doc.url)  # final URL after redirects
             if depth == req.max_depth:
                 continue
-            new_links = [u for u in doc.links if u not in seen and url_filter.allows(u)]
+            new_links = [
+                u
+                for u in doc.links
+                if u not in seen and url_filter.allows(u) and (allow is None or allow(u))
+            ]
             for link in new_links[: req.max_breadth]:
                 seen.add(link)
                 discovered.append(link)
@@ -89,9 +98,11 @@ async def traverse(
     return base_url, discovered[: req.limit], docs[: req.limit]
 
 
-async def _fetch_doc(fetcher: Fetcher, url: str, fmt: str, advanced: bool) -> Document | None:
+async def _fetch_doc(
+    fetcher: Fetcher, url: str, fmt: str, advanced: bool, allow: Callable[[str], bool] | None
+) -> Document | None:
     try:
-        page = await fetcher.fetch(url)
+        page = await fetcher.fetch(url, allow=allow)
     except FetchError:
         return None
     return await asyncio.to_thread(extract, page, fmt=fmt, advanced=advanced)

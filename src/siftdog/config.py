@@ -12,6 +12,8 @@ class Settings(BaseSettings):
 
     # Comma-separated list of accepted API keys. Empty = auth disabled (local dev only).
     api_keys: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    # TOML file of per-key policies (domains, endpoints, rate limits); see policy.py.
+    policy_file: str = ""
 
     # Search backends in fallback order: searxng (no key), brave, exa, parallel, tavily.
     # Keyed backends use the operator's own API key below.

@@ -9,6 +9,7 @@ from .answer import AnswerGenerator
 from .extract import Document, extract
 from .fetch import Fetcher, FetchError
 from .models import SearchRequest, SearchResult
+from .policy import UNRESTRICTED, Policy, RateLimiter
 from .providers import Hit, SearchProvider
 from .rank import best_chunks, bm25_scores, combine_scores
 
@@ -39,8 +40,11 @@ class SearchService:
         self.provider = provider
         self.fetcher = fetcher
         self.answerer = answerer
+        self.limiter = RateLimiter()
 
-    async def search(self, req: SearchRequest) -> tuple[list[SearchResult], list[str]]:
+    async def search(
+        self, req: SearchRequest, policy: Policy = UNRESTRICTED
+    ) -> tuple[list[SearchResult], list[str]]:
         images_task = (
             asyncio.create_task(self.provider.images(req.query, max_results=req.max_results or 5))
             if req.include_images
@@ -60,23 +64,27 @@ class SearchService:
             hits = [h for h in hits if domain_matches(h.url, req.include_domains)]
         if req.exclude_domains:
             hits = [h for h in hits if not domain_matches(h.url, req.exclude_domains)]
-        hits = hits[: req.max_results]
+        hits = [h for h in hits if policy.allows_url(h.url)][: req.max_results]
 
-        results = await self._build_results(req, hits)
+        results = await self._build_results(req, hits, policy)
         images: list[str] = []
         if images_task:
             try:
-                images = await images_task
+                images = [u for u in await images_task if policy.allows_url(u)]
             except Exception:  # images are best-effort; never fail the search over them
                 log.exception("image search failed")
         return results, images
 
-    async def _build_results(self, req: SearchRequest, hits: list[Hit]) -> list[SearchResult]:
+    async def _build_results(
+        self, req: SearchRequest, hits: list[Hit], policy: Policy
+    ) -> list[SearchResult]:
         advanced = req.search_depth == "advanced"
         raw_fmt = "text" if req.include_raw_content == "text" else "markdown"
         docs: list[Document | None] = [None] * len(hits)
         if advanced or req.include_raw_content:
-            docs = await asyncio.gather(*(self._fetch_doc(h.url, raw_fmt, advanced) for h in hits))
+            docs = await asyncio.gather(
+                *(self._fetch_doc(h.url, raw_fmt, advanced, policy) for h in hits)
+            )
 
         # Snippet relevance is scored across all hits at once so BM25 has corpus statistics.
         contents = [h.snippet for h in hits]
@@ -102,9 +110,11 @@ class SearchService:
         ]
         return sorted(results, key=lambda r: r.score, reverse=True)
 
-    async def _fetch_doc(self, url: str, fmt: str, advanced: bool) -> Document | None:
+    async def _fetch_doc(
+        self, url: str, fmt: str, advanced: bool, policy: Policy
+    ) -> Document | None:
         try:
-            page = await self.fetcher.fetch(url)
+            page = await self.fetcher.fetch(url, allow=policy.allows_url)
         except FetchError as e:
             log.info("fetch failed for %s: %s", url, e)
             return None

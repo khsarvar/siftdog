@@ -1,0 +1,17 @@
+# Per-key access policy for Siftdog. Point POLICY_FILE at a copy of this file.
+# A [keys.<name>] section inherits every setting it leaves out from [default].
+# Keys listed in API_KEYS get the [default] policy. Domains also match their subdomains.
+
+[default]
+# Applies to API_KEYS keys, to keys below unless they override it, and to every caller
+# when no keys are configured (auth disabled).
+blocked_domains = ["internal.example.com"]
+
+[keys.docs-agent]
+key = "replace-with-a-long-random-key"     # or key_sha256 = "<hex sha256 of the key>"
+allowed_domains = ["docs.python.org", "github.com"]
+endpoints = ["search", "extract"]          # any of: search, extract, crawl, map
+allow_answers = false                      # refuse include_answer (LLM cost)
+requests_per_minute = 30
+daily_requests = 2000                      # resets at 00:00 UTC
+max_crawl_pages = 20                       # cap on /crawl and /map limit

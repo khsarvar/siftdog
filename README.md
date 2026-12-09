@@ -206,7 +206,7 @@ logs which engines were down. To reduce blocking, enable more engines in
 `docker/searxng/settings.yml` and avoid bursts of identical searches.
 
 ### Is it safe to expose Siftdog on a public server?
-Set `API_KEYS` so only your clients can call it. `/extract` and `/crawl` fetch caller-supplied
+Set `API_KEYS` (or a [`POLICY_FILE`](#per-key-policy)) so only your clients can call it. `/extract` and `/crawl` fetch caller-supplied
 URLs, so Siftdog refuses private, loopback and link-local addresses, checked on every redirect and
 at connect time against the exact address used, which also stops DNS rebinding.
 
@@ -263,10 +263,42 @@ BRAVE_API_KEY=...
 The server refuses to start if a listed backend has no key. Image search (`include_images`)
 uses SearXNG or Tavily; the other backends return no images. Keys and queries are never logged.
 
+## Per-key policy
+
+Set `POLICY_FILE` to a TOML file to give each API key its own rules. A key can be limited to
+certain domains and endpoints, refused `include_answer`, capped on crawl size, and rate limited.
+See [`policy.example.toml`](policy.example.toml):
+
+```toml
+[default]                          # API_KEYS keys, and everyone when auth is off
+blocked_domains = ["internal.example.com"]
+
+[keys.docs-agent]
+key = "replace-with-a-long-random-key"   # or key_sha256
+allowed_domains = ["docs.python.org", "github.com"]
+endpoints = ["search", "extract"]
+requests_per_minute = 30
+daily_requests = 2000
+```
+
+- **Domains** apply everywhere: search results, every page fetched (including each redirect
+  hop), and links followed by `/crawl` and `/map`. `include_domains` is narrowed to the allowed
+  domains; blocked domains are added to `exclude_domains`. Domains match their subdomains.
+- **Refusals** are `403` (endpoint, domain or `include_answer` not allowed), `429` with
+  `Retry-After` (rate limit), and `/extract` lists blocked URLs in `failed_results`. MCP tool
+  calls get the same rules for the key that opened the connection; `siftdog mcp` over stdio
+  uses `[default]`.
+- Errors name the key (`docs-agent`), never the key itself. Rate limits are counted in memory
+  per server process and reset on restart.
+- An invalid policy file stops the server at startup.
+
+With Docker, mount the file and set the variable, e.g. `-v ./policy.toml:/policy.toml:ro -e
+POLICY_FILE=/policy.toml`.
+
 ## Configuration
 
-Environment variables (see `.env.example`): `API_KEYS`, `SEARCH_PROVIDERS`, `SEARXNG_URL`,
-`BRAVE_API_KEY`, `EXA_API_KEY`, `PARALLEL_API_KEY`, `TAVILY_API_KEY`, `ANSWER_ENABLED`,
+Environment variables (see `.env.example`): `API_KEYS`, `POLICY_FILE`, `SEARCH_PROVIDERS`,
+`SEARXNG_URL`, `BRAVE_API_KEY`, `EXA_API_KEY`, `PARALLEL_API_KEY`, `TAVILY_API_KEY`, `ANSWER_ENABLED`,
 `ANSWER_MODEL`, `ANSWER_EFFORT`, `FETCH_TIMEOUT`, `FETCH_CONCURRENCY`, `FETCH_MAX_BYTES`,
 `ALLOW_PRIVATE_NETWORKS`, `CRAWL_MAX_LIMIT`, `MCP_ALLOWED_HOSTS`.
 
