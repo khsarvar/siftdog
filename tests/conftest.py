@@ -45,8 +45,9 @@ class FakeProvider:
         self.hits = hits
         self.queries: list[str] = []
 
-    async def search(self, query, *, topic, time_range, max_results):
+    async def search(self, query, *, topic, time_range, max_results, **domains):
         self.queries.append(query)
+        self.domains = domains
         return self.hits[:max_results]
 
     async def images(self, query, *, max_results):

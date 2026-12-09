@@ -1,9 +1,15 @@
 """Web search backends. A provider only returns raw hits (title/url/snippet); ranking,
-content extraction and answers happen in search.py so every backend gets them for free."""
+content extraction and answers happen in search.py so every backend gets them for free.
+
+SearXNG needs no key. Brave, Exa, Parallel and Tavily use the operator's own API keys.
+`SEARCH_PROVIDERS` lists the backends in order; `FallbackProvider` moves to the next one when a
+backend fails or finds nothing. Queries and API keys are never logged."""
 
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Protocol
+from datetime import UTC, datetime, timedelta
+from typing import Any, Protocol
 
 import httpx
 
@@ -24,28 +30,89 @@ class Hit:
 
 class SearchProvider(Protocol):
     async def search(
-        self, query: str, *, topic: str, time_range: str | None, max_results: int
+        self,
+        query: str,
+        *,
+        topic: str,
+        time_range: str | None,
+        max_results: int,
+        include_domains: Sequence[str] = (),
+        exclude_domains: Sequence[str] = (),
     ) -> list[Hit]: ...
 
     async def images(self, query: str, *, max_results: int) -> list[str]: ...
 
 
+# Callers may send Tavily's short forms; providers below all take the long ones.
 _TIME_RANGES = {"d": "day", "w": "week", "m": "month", "y": "year"}
+_TIME_DAYS = {"day": 1, "week": 7, "month": 31, "year": 365}
+TIMEOUT = 20
+
+
+def normalize_time_range(time_range: str | None) -> str | None:
+    return _TIME_RANGES.get(time_range, time_range) if time_range else None
+
+
+def since(time_range: str | None) -> datetime | None:
+    """Earliest publish time for a time_range, or None for no limit."""
+    days = _TIME_DAYS.get(normalize_time_range(time_range) or "")
+    return datetime.now(UTC) - timedelta(days=days) if days else None
+
+
+def site_query(query: str, include_domains: Sequence[str]) -> str:
+    """Restrict a keyword query to domains with `site:` operators, for engines without a
+    domain parameter. search.py also filters hits by domain, so this only improves recall."""
+    if not include_domains:
+        return query
+    sites = " OR ".join(f"site:{d}" for d in include_domains)
+    return f"{query} ({sites})" if len(include_domains) > 1 else f"{query} {sites}"
+
+
+async def request_json(
+    client: httpx.AsyncClient, name: str, method: str, url: str, **kwargs: Any
+) -> Any:
+    """One API call; every failure becomes a ProviderError naming the backend, never the query."""
+    try:
+        resp = await client.request(method, url, timeout=TIMEOUT, **kwargs)
+    except httpx.HTTPError as e:
+        raise ProviderError(f"{name} request failed: {type(e).__name__}") from e
+    if resp.status_code in (401, 403):
+        raise ProviderError(f"{name} rejected the API key (HTTP {resp.status_code})")
+    if resp.status_code == 429:
+        raise ProviderError(f"{name} rate limit or quota exceeded (HTTP 429)")
+    if resp.status_code >= 400:
+        raise ProviderError(f"{name} returned HTTP {resp.status_code}")
+    try:
+        return resp.json()
+    except ValueError as e:
+        raise ProviderError(f"{name} returned invalid JSON") from e
 
 
 class SearxngProvider:
     """Queries a SearXNG instance's JSON API (requires `json` in search.formats)."""
+
+    name = "searxng"
 
     def __init__(self, client: httpx.AsyncClient, base_url: str):
         self._client = client
         self._base_url = base_url.rstrip("/")
 
     async def search(
-        self, query: str, *, topic: str, time_range: str | None, max_results: int
+        self,
+        query: str,
+        *,
+        topic: str,
+        time_range: str | None,
+        max_results: int,
+        include_domains: Sequence[str] = (),
+        exclude_domains: Sequence[str] = (),
     ) -> list[Hit]:
-        params = {"q": query, "categories": "news" if topic == "news" else "general"}
+        params = {
+            "q": site_query(query, include_domains),
+            "categories": "news" if topic == "news" else "general",
+        }
         if time_range:
-            params["time_range"] = _TIME_RANGES.get(time_range, time_range)
+            params["time_range"] = normalize_time_range(time_range)
         hits: list[Hit] = []
         seen: set[str] = set()
         failed: dict[str, None] = {}  # engines SearXNG reported as failing (ordered set)
@@ -90,15 +157,306 @@ class SearxngProvider:
         """One SearXNG request: (results, failing engines as "name (reason)")."""
         try:
             resp = await self._client.get(
-                f"{self._base_url}/search", params={**params, "format": "json"}, timeout=20
+                f"{self._base_url}/search", params={**params, "format": "json"}, timeout=TIMEOUT
             )
             resp.raise_for_status()
             data = resp.json()
+        except httpx.HTTPStatusError as e:
+            raise ProviderError(f"SearXNG returned HTTP {e.response.status_code}") from e
         except (httpx.HTTPError, ValueError) as e:
-            raise ProviderError(f"SearXNG request failed: {e}") from e
+            # Not str(e): httpx messages include the request URL, which carries the query.
+            raise ProviderError(f"SearXNG request failed: {type(e).__name__}") from e
         failed = [
             f"{entry[0]} ({entry[1]})" if len(entry) > 1 else str(entry[0])
             for entry in data.get("unresponsive_engines") or []
             if isinstance(entry, list | tuple) and entry
         ]
         return data.get("results", []), failed
+
+
+class BraveProvider:
+    """Brave Search API (own index). Docs: api-dashboard.search.brave.com."""
+
+    name = "brave"
+    URL = "https://api.search.brave.com/res/v1/web/search"
+    _FRESHNESS = {"day": "pd", "week": "pw", "month": "pm", "year": "py"}
+    _PAGE = 20  # Brave's maximum `count`
+
+    def __init__(self, client: httpx.AsyncClient, api_key: str):
+        self._client = client
+        self._headers = {"X-Subscription-Token": api_key, "Accept": "application/json"}
+
+    async def search(
+        self,
+        query: str,
+        *,
+        topic: str,
+        time_range: str | None,
+        max_results: int,
+        include_domains: Sequence[str] = (),
+        exclude_domains: Sequence[str] = (),
+    ) -> list[Hit]:
+        params: dict[str, Any] = {"q": site_query(query, include_domains), "count": self._PAGE}
+        if freshness := self._FRESHNESS.get(normalize_time_range(time_range) or ""):
+            params["freshness"] = freshness
+        hits: list[Hit] = []
+        seen: set[str] = set()
+        for offset in range(3):  # `offset` is a page index; 3 pages cover any request we make
+            data = await request_json(
+                self._client,
+                "Brave",
+                "GET",
+                self.URL,
+                params={**params, "offset": offset},
+                headers=self._headers,
+            )
+            results = (data.get("web") or {}).get("results") or []
+            for r in results:
+                url = r.get("url")
+                if url and url not in seen:
+                    seen.add(url)
+                    hits.append(
+                        Hit(
+                            title=r.get("title") or "",
+                            url=url,
+                            snippet=r.get("description") or "",
+                            published_date=r.get("page_age"),
+                        )
+                    )
+            if len(results) < self._PAGE or len(hits) >= max_results:
+                break
+        return hits[:max_results]
+
+    async def images(self, query: str, *, max_results: int) -> list[str]:
+        return []  # not supported yet; images are best-effort
+
+
+class ExaProvider:
+    """Exa search API (own index, neural search). Docs: docs.exa.ai/reference/search."""
+
+    name = "exa"
+    URL = "https://api.exa.ai/search"
+
+    def __init__(self, client: httpx.AsyncClient, api_key: str):
+        self._client = client
+        self._headers = {"x-api-key": api_key}
+
+    async def search(
+        self,
+        query: str,
+        *,
+        topic: str,
+        time_range: str | None,
+        max_results: int,
+        include_domains: Sequence[str] = (),
+        exclude_domains: Sequence[str] = (),
+    ) -> list[Hit]:
+        body: dict[str, Any] = {
+            "query": query,
+            "numResults": min(max_results, 100),
+            "contents": {"highlights": True},
+        }
+        if topic == "news":
+            body["category"] = "news"
+        if start := since(time_range):
+            body["startPublishedDate"] = start.isoformat().replace("+00:00", "Z")
+        if include_domains:
+            body["includeDomains"] = list(include_domains)
+        if exclude_domains:
+            body["excludeDomains"] = list(exclude_domains)
+        data = await request_json(
+            self._client, "Exa", "POST", self.URL, json=body, headers=self._headers
+        )
+        hits = []
+        for r in data.get("results") or []:
+            if not r.get("url"):
+                continue
+            highlights = [h for h in r.get("highlights") or [] if isinstance(h, str)]
+            snippet = " ".join(highlights) or (r.get("text") or "")[:500]
+            hits.append(
+                Hit(
+                    title=r.get("title") or "",
+                    url=r["url"],
+                    snippet=snippet,
+                    published_date=r.get("publishedDate"),
+                )
+            )
+        return hits
+
+    async def images(self, query: str, *, max_results: int) -> list[str]:
+        return []
+
+
+class ParallelProvider:
+    """Parallel Search API (own index). Docs: docs.parallel.ai."""
+
+    name = "parallel"
+    URL = "https://api.parallel.ai/v1/search"
+
+    def __init__(self, client: httpx.AsyncClient, api_key: str):
+        self._client = client
+        self._headers = {"x-api-key": api_key}
+
+    async def search(
+        self,
+        query: str,
+        *,
+        topic: str,
+        time_range: str | None,
+        max_results: int,
+        include_domains: Sequence[str] = (),
+        exclude_domains: Sequence[str] = (),
+    ) -> list[Hit]:
+        objective = f"Recent news: {query}" if topic == "news" else query
+        policy: dict[str, Any] = {}
+        if include_domains:
+            policy["include_domains"] = list(include_domains)
+        if exclude_domains:
+            policy["exclude_domains"] = list(exclude_domains)
+        if start := since(time_range):
+            policy["after_date"] = start.date().isoformat()
+        settings: dict[str, Any] = {"max_results": max_results}
+        if policy:
+            settings["source_policy"] = policy
+        body = {"objective": objective, "search_queries": [query], "advanced_settings": settings}
+        data = await request_json(
+            self._client, "Parallel", "POST", self.URL, json=body, headers=self._headers
+        )
+        return [
+            Hit(
+                title=r.get("title") or "",
+                url=r["url"],
+                snippet=" ".join(e for e in r.get("excerpts") or [] if isinstance(e, str)),
+                published_date=r.get("publish_date"),
+            )
+            for r in data.get("results") or []
+            if r.get("url")
+        ]
+
+    async def images(self, query: str, *, max_results: int) -> list[str]:
+        return []
+
+
+class TavilyProvider:
+    """Tavily search API, for teams moving off Tavily gradually or keeping it as a fallback.
+    Docs: docs.tavily.com."""
+
+    name = "tavily"
+    URL = "https://api.tavily.com/search"
+
+    def __init__(self, client: httpx.AsyncClient, api_key: str):
+        self._client = client
+        self._headers = {"Authorization": f"Bearer {api_key}"}
+
+    async def search(
+        self,
+        query: str,
+        *,
+        topic: str,
+        time_range: str | None,
+        max_results: int,
+        include_domains: Sequence[str] = (),
+        exclude_domains: Sequence[str] = (),
+    ) -> list[Hit]:
+        body: dict[str, Any] = {
+            "query": query,
+            "topic": "news" if topic == "news" else "general",
+            "max_results": min(max_results, 20),
+            "include_published_date": True,
+        }
+        if time_range:
+            body["time_range"] = normalize_time_range(time_range)
+        if include_domains:
+            body["include_domains"] = list(include_domains)
+        if exclude_domains:
+            body["exclude_domains"] = list(exclude_domains)
+        data = await self._post(body)
+        return [
+            Hit(
+                title=r.get("title") or "",
+                url=r["url"],
+                snippet=r.get("content") or "",
+                published_date=r.get("published_date"),
+            )
+            for r in data.get("results") or []
+            if r.get("url")
+        ]
+
+    async def images(self, query: str, *, max_results: int) -> list[str]:
+        data = await self._post({"query": query, "max_results": 5, "include_images": True})
+        urls = [i if isinstance(i, str) else (i or {}).get("url") for i in data.get("images") or []]
+        return list(dict.fromkeys(u for u in urls if u))[:max_results]
+
+    async def _post(self, body: dict) -> Any:
+        return await request_json(
+            self._client, "Tavily", "POST", self.URL, json=body, headers=self._headers
+        )
+
+
+class FallbackProvider:
+    """Tries backends in order. A backend that errors or finds nothing hands over to the next;
+    the error says why each one failed, so an operator can tell a bad key from a blocked IP."""
+
+    def __init__(self, providers: Sequence[SearchProvider]):
+        if not providers:
+            raise ValueError("FallbackProvider needs at least one provider")
+        self.providers = list(providers)
+
+    async def search(self, query: str, **kwargs: Any) -> list[Hit]:
+        errors: list[str] = []
+        for provider in self.providers:
+            try:
+                hits = await provider.search(query, **kwargs)
+            except ProviderError as e:
+                errors.append(str(e))
+                log.warning("search provider %s failed: %s", _name(provider), e)
+                continue
+            if hits:
+                return hits
+        if errors and len(errors) == len(self.providers):
+            raise ProviderError("all search providers failed: " + "; ".join(errors))
+        return []
+
+    async def images(self, query: str, *, max_results: int) -> list[str]:
+        for provider in self.providers:
+            try:
+                if urls := await provider.images(query, max_results=max_results):
+                    return urls
+            except ProviderError as e:
+                log.warning("image search on %s failed: %s", _name(provider), e)
+        return []
+
+
+def _name(provider: SearchProvider) -> str:
+    return getattr(provider, "name", type(provider).__name__)
+
+
+KEYED_PROVIDERS = {
+    "brave": BraveProvider,
+    "exa": ExaProvider,
+    "parallel": ParallelProvider,
+    "tavily": TavilyProvider,
+}
+PROVIDER_NAMES = ("searxng", *KEYED_PROVIDERS)
+
+
+def build_provider(
+    names: Sequence[str], keys: dict[str, str], client: httpx.AsyncClient, searxng_url: str
+) -> SearchProvider:
+    """The configured backend chain. Raises ValueError on an unknown name or a missing key,
+    so a misconfigured server fails at startup instead of on the first search."""
+    providers: list[SearchProvider] = []
+    for name in names or ["searxng"]:
+        if name == "searxng":
+            providers.append(SearxngProvider(client, searxng_url))
+        elif name in KEYED_PROVIDERS:
+            if not keys.get(name):
+                raise ValueError(
+                    f"SEARCH_PROVIDERS includes {name} but {name.upper()}_API_KEY is empty"
+                )
+            providers.append(KEYED_PROVIDERS[name](client, keys[name]))
+        else:
+            raise ValueError(
+                f"unknown search provider {name!r}; choose from {', '.join(PROVIDER_NAMES)}"
+            )
+    return providers[0] if len(providers) == 1 else FallbackProvider(providers)

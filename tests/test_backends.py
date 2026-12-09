@@ -1,0 +1,320 @@
+"""Keyed search backends (Brave, Exa, Parallel, Tavily), the fallback chain and its config.
+All HTTP goes through httpx.MockTransport; nothing touches the network."""
+
+import json
+import logging
+
+import httpx
+import pytest
+from conftest import mock_transport
+from fastapi.testclient import TestClient
+
+from siftdog.app import create_app
+from siftdog.config import Settings
+from siftdog.fetch import Fetcher
+from siftdog.providers import (
+    BraveProvider,
+    ExaProvider,
+    FallbackProvider,
+    Hit,
+    ParallelProvider,
+    ProviderError,
+    SearxngProvider,
+    TavilyProvider,
+    build_provider,
+)
+from siftdog.search import SearchService
+
+KEY = "secret-key-123"
+
+
+def recording(responder):
+    """A client whose transport records each request and answers with `responder(request)`."""
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return responder(request)
+
+    return httpx.AsyncClient(transport=httpx.MockTransport(handler)), seen
+
+
+def reply(status: int = 200, body: dict | None = None):
+    return lambda request: httpx.Response(status, json=body or {})
+
+
+async def run(provider, **overrides):
+    kwargs = {"topic": "general", "time_range": None, "max_results": 5, **overrides}
+    return await provider.search("rust async runtimes", **kwargs)
+
+
+# Brave
+
+
+async def test_brave_maps_request_and_parses_web_results():
+    body = {
+        "web": {
+            "results": [
+                {"title": "Tokio", "url": "https://tokio.rs/", "description": "An async runtime"},
+                {"title": "Dup", "url": "https://tokio.rs/", "description": "duplicate"},
+                {"title": "No url"},
+            ]
+        }
+    }
+    client, seen = recording(reply(body=body))
+    hits = await run(BraveProvider(client, KEY), time_range="w", include_domains=["tokio.rs"])
+    assert hits == [Hit("Tokio", "https://tokio.rs/", "An async runtime")]
+    req = seen[0]
+    assert req.method == "GET" and req.url.host == "api.search.brave.com"
+    assert req.headers["X-Subscription-Token"] == KEY
+    assert req.url.params["q"] == "rust async runtimes site:tokio.rs"
+    assert req.url.params["freshness"] == "pw"
+    assert req.url.params["offset"] == "0"
+
+
+async def test_brave_pages_until_it_has_enough():
+    def responder(request):
+        offset = int(request.url.params["offset"])
+        results = [{"title": "t", "url": f"https://x.example/{offset}/{i}"} for i in range(20)]
+        return httpx.Response(200, json={"web": {"results": results}})
+
+    client, seen = recording(responder)
+    hits = await run(BraveProvider(client, KEY), max_results=30)
+    assert len(hits) == 30
+    assert [r.url.params["offset"] for r in seen] == ["0", "1"]
+
+
+# Exa
+
+
+async def test_exa_maps_request_and_joins_highlights():
+    body = {
+        "results": [
+            {
+                "title": "Tokio",
+                "url": "https://tokio.rs/",
+                "highlights": ["Tokio is a runtime.", "It is fast."],
+                "publishedDate": "2026-11-01T00:00:00.000Z",
+            },
+            {"title": "Text only", "url": "https://t.example/", "text": "x" * 900},
+        ]
+    }
+    client, seen = recording(reply(body=body))
+    hits = await run(
+        ExaProvider(client, KEY),
+        topic="news",
+        time_range="month",
+        include_domains=["tokio.rs"],
+        exclude_domains=["spam.example"],
+    )
+    assert hits[0] == Hit(
+        "Tokio", "https://tokio.rs/", "Tokio is a runtime. It is fast.", "2026-11-01T00:00:00.000Z"
+    )
+    assert len(hits[1].snippet) == 500
+    sent = json.loads(seen[0].content)
+    assert seen[0].headers["x-api-key"] == KEY
+    assert sent["query"] == "rust async runtimes"
+    assert sent["numResults"] == 5 and sent["category"] == "news"
+    assert sent["includeDomains"] == ["tokio.rs"] and sent["excludeDomains"] == ["spam.example"]
+    assert sent["startPublishedDate"].endswith("Z")
+
+
+# Parallel
+
+
+async def test_parallel_maps_request_into_advanced_settings():
+    body = {
+        "results": [
+            {
+                "title": "Tokio",
+                "url": "https://tokio.rs/",
+                "excerpts": ["one", "two"],
+                "publish_date": "2026-10-01",
+            }
+        ]
+    }
+    client, seen = recording(reply(body=body))
+    hits = await run(ParallelProvider(client, KEY), time_range="year", include_domains=["tokio.rs"])
+    assert hits == [Hit("Tokio", "https://tokio.rs/", "one two", "2026-10-01")]
+    sent = json.loads(seen[0].content)
+    assert seen[0].url.path == "/v1/search" and seen[0].headers["x-api-key"] == KEY
+    assert sent["search_queries"] == ["rust async runtimes"]
+    # Parallel rejects these at the top level (422); they belong in advanced_settings.
+    assert "max_results" not in sent and "source_policy" not in sent
+    settings = sent["advanced_settings"]
+    assert settings["max_results"] == 5
+    assert settings["source_policy"]["include_domains"] == ["tokio.rs"]
+    assert len(settings["source_policy"]["after_date"]) == 10  # YYYY-MM-DD
+
+
+# Tavily
+
+
+async def test_tavily_maps_request_and_parses_results():
+    body = {
+        "results": [
+            {
+                "title": "Tokio",
+                "url": "https://tokio.rs/",
+                "content": "runtime",
+                "published_date": "Sun, 01 Nov 2026",
+            }
+        ]
+    }
+    client, seen = recording(reply(body=body))
+    hits = await run(TavilyProvider(client, KEY), time_range="d", max_results=40)
+    assert hits == [Hit("Tokio", "https://tokio.rs/", "runtime", "Sun, 01 Nov 2026")]
+    sent = json.loads(seen[0].content)
+    assert seen[0].headers["Authorization"] == f"Bearer {KEY}"
+    assert sent["time_range"] == "day" and sent["max_results"] == 20  # Tavily's cap
+    assert sent["topic"] == "general"
+
+
+async def test_tavily_images_accept_strings_and_objects():
+    body = {"images": ["https://i.example/a.png", {"url": "https://i.example/b.png"}, {}]}
+    client, _ = recording(reply(body=body))
+    images = await TavilyProvider(client, KEY).images("q", max_results=5)
+    assert images == ["https://i.example/a.png", "https://i.example/b.png"]
+
+
+# Errors
+
+
+@pytest.mark.parametrize(
+    ("status", "message"),
+    [(401, "rejected the API key"), (429, "rate limit"), (500, "HTTP 500")],
+)
+async def test_http_errors_become_provider_errors_without_leaking(status, message, caplog):
+    client, _ = recording(reply(status))
+    with pytest.raises(ProviderError) as exc:
+        await run(ExaProvider(client, KEY))
+    assert message in str(exc.value)
+    assert KEY not in str(exc.value) and "rust async" not in str(exc.value)
+
+
+async def test_network_errors_become_provider_errors():
+    def responder(request):
+        raise httpx.ConnectError("boom", request=request)
+
+    client, _ = recording(responder)
+    with pytest.raises(ProviderError, match="Brave request failed"):
+        await run(BraveProvider(client, KEY))
+
+
+# Fallback
+
+
+class Stub:
+    def __init__(self, name, hits=None, error=None, images=None):
+        self.name, self.hits, self.error, self._images = name, hits or [], error, images or []
+        self.calls = 0
+
+    async def search(self, query, **kwargs):
+        self.calls += 1
+        if self.error:
+            raise ProviderError(self.error)
+        return self.hits
+
+    async def images(self, query, *, max_results):
+        return self._images
+
+
+HIT = Hit("t", "https://a.example/", "s")
+
+
+async def test_fallback_moves_on_after_error_or_empty(caplog):
+    broken, empty, good, unused = (
+        Stub("brave", error="Brave rejected the API key (HTTP 401)"),
+        Stub("exa"),
+        Stub("searxng", hits=[HIT]),
+        Stub("tavily", hits=[HIT]),
+    )
+    with caplog.at_level(logging.WARNING, logger="siftdog.providers"):
+        hits = await run(FallbackProvider([broken, empty, good, unused]))
+    assert hits == [HIT]
+    assert unused.calls == 0
+    assert "brave failed: Brave rejected the API key" in caplog.text
+    assert "rust async" not in caplog.text
+
+
+async def test_fallback_raises_with_every_reason_when_all_fail():
+    chain = FallbackProvider([Stub("a", error="A down"), Stub("b", error="B down")])
+    with pytest.raises(ProviderError, match="all search providers failed: A down; B down"):
+        await run(chain)
+
+
+async def test_fallback_returns_empty_when_a_provider_succeeds_with_nothing():
+    assert await run(FallbackProvider([Stub("a", error="A down"), Stub("b")])) == []
+
+
+async def test_fallback_images_use_first_provider_with_any():
+    chain = FallbackProvider([Stub("a"), Stub("b", images=["https://i/x.png"])])
+    assert await chain.images("q", max_results=3) == ["https://i/x.png"]
+
+
+# Config
+
+
+def test_build_provider_defaults_to_searxng():
+    provider = build_provider([], {}, httpx.AsyncClient(), "http://sx")
+    assert isinstance(provider, SearxngProvider)
+
+
+def test_build_provider_chains_in_order():
+    keys = {"brave": "k1", "tavily": "k2"}
+    chain = build_provider(["brave", "searxng", "tavily"], keys, httpx.AsyncClient(), "http://sx")
+    assert [type(p) for p in chain.providers] == [BraveProvider, SearxngProvider, TavilyProvider]
+
+
+def test_build_provider_rejects_missing_key_and_unknown_name():
+    with pytest.raises(ValueError, match="EXA_API_KEY is empty"):
+        build_provider(["exa"], {"exa": ""}, httpx.AsyncClient(), "http://sx")
+    with pytest.raises(ValueError, match="unknown search provider 'bing'"):
+        build_provider(["bing"], {}, httpx.AsyncClient(), "http://sx")
+
+
+def test_settings_parse_search_providers_from_env(monkeypatch):
+    monkeypatch.setenv("SEARCH_PROVIDERS", " Brave, searxng ")
+    monkeypatch.setenv("BRAVE_API_KEY", "k")
+    settings = Settings(_env_file=None)
+    assert settings.search_providers == ["brave", "searxng"]
+    assert settings.provider_keys()["brave"] == "k"
+
+
+# End to end through the API
+
+
+def test_search_endpoint_uses_native_domain_filters_and_post_filters():
+    body = {
+        "results": [
+            {"title": "In", "url": "https://docs.example.com/usage", "content": "run() usage"},
+            {"title": "Out", "url": "https://elsewhere.example/", "content": "ignored"},
+        ]
+    }
+    client, seen = recording(reply(body=body))
+    settings = Settings(allow_private_networks=True, _env_file=None)
+    fetcher = Fetcher(httpx.AsyncClient(transport=mock_transport()), settings)
+    app = create_app(settings, SearchService(TavilyProvider(client, KEY), fetcher, None))
+    with TestClient(app) as api:
+        resp = api.post("/search", json={"query": "usage", "include_domains": ["example.com"]})
+    assert resp.status_code == 200
+    assert [r["url"] for r in resp.json()["results"]] == ["https://docs.example.com/usage"]
+    assert json.loads(seen[0].content)["include_domains"] == ["example.com"]
+
+
+def test_search_endpoint_returns_502_naming_each_failed_provider():
+    settings = Settings(allow_private_networks=True, _env_file=None)
+    fetcher = Fetcher(httpx.AsyncClient(transport=mock_transport()), settings)
+    chain = FallbackProvider([Stub("a", error="Brave rejected the API key (HTTP 401)")])
+    app = create_app(settings, SearchService(chain, fetcher, None))
+    with TestClient(app) as api:
+        resp = api.post("/search", json={"query": "q"})
+    assert resp.status_code == 502
+    assert "Brave rejected the API key" in resp.json()["detail"]["error"]
+
+
+async def test_searxng_http_errors_do_not_include_the_query():
+    client, _ = recording(reply(503))
+    with pytest.raises(ProviderError) as exc:
+        await run(SearxngProvider(client, "http://sx"))
+    assert str(exc.value) == "SearXNG returned HTTP 503"
