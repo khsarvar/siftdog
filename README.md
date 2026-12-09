@@ -323,11 +323,36 @@ crawl and map, from REST and MCP, as one JSON line:
 
 The application log stays free of queries and keys; only the audit log has them.
 
+## Hidden-content cleaning
+
+Hidden text is a common way to slip instructions to an agent (indirect prompt injection): a
+person reading the page never sees it, but a model reading the extracted text does. Siftdog
+removes it before page text reaches the caller, for search (`advanced` and raw content),
+`/extract`, `/crawl` and the MCP tools. On by default; `SANITIZE_CONTENT=false` turns it off.
+
+- **Hidden elements** are dropped before extraction: the `hidden` attribute,
+  `aria-hidden="true"`, `<template>`, and inline styles such as `display:none`,
+  `visibility:hidden`, `opacity:0`, a zero font size or large negative offsets.
+- **Invisible characters** are deleted from page text, titles and search snippets:
+  zero-width characters, bidi controls, and Unicode tag characters that can spell out text
+  invisibly.
+- **Instruction-like phrases** in visible text ("ignore previous instructions", fake
+  `<system>` tags, ...) are counted but never removed, since pages about prompt injection
+  contain them legitimately.
+
+With the [audit log](#audit-log) on, records include a `sanitized` list per page, e.g.
+`{"url": "...", "hidden_elements": 2, "suspicious_phrases": 1}`. Hidden text is normal on most
+sites (menus, dialogs); `suspicious_phrases` is the signal worth alerting on.
+
+Limits: styles from stylesheets (`class="hidden"`), text coloured like its background and
+content changed by JavaScript aren't detected. This narrows the attack surface; agents should
+still treat fetched text as untrusted data, not instructions.
+
 ## Configuration
 
 Environment variables (see `.env.example`): `API_KEYS`, `POLICY_FILE`, `AUDIT_LOG`,
 `AUDIT_LOG_QUERIES`, `SEARCH_PROVIDERS`, `SEARXNG_URL`, `BRAVE_API_KEY`, `EXA_API_KEY`,
-`PARALLEL_API_KEY`, `TAVILY_API_KEY`, `ANSWER_ENABLED`,
+`PARALLEL_API_KEY`, `TAVILY_API_KEY`, `SANITIZE_CONTENT`, `ANSWER_ENABLED`,
 `ANSWER_MODEL`, `ANSWER_EFFORT`, `FETCH_TIMEOUT`, `FETCH_CONCURRENCY`, `FETCH_MAX_BYTES`,
 `ALLOW_PRIVATE_NETWORKS`, `CRAWL_MAX_LIMIT`, `MCP_ALLOWED_HOSTS`.
 

@@ -138,7 +138,11 @@ async def _extract(
         except FetchError as e:
             return FailedResult(url=url, error=str(e))
         doc = await asyncio.to_thread(
-            extract, page, fmt=req.format, advanced=req.extract_depth == "advanced"
+            extract,
+            page,
+            fmt=req.format,
+            advanced=req.extract_depth == "advanced",
+            sanitize=service.fetcher.sanitize,
         )
         if not doc.content:
             return FailedResult(url=url, error="no extractable content")

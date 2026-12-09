@@ -6,7 +6,9 @@ from urllib.parse import urldefrag, urljoin
 import lxml.html
 import trafilatura
 
+from .audit import note_sanitized
 from .fetch import Page
+from .sanitize import Report, count_suspicious, strip_hidden_html, strip_invisible
 
 
 @dataclass
@@ -19,12 +21,32 @@ class Document:
     links: list[str] = field(default_factory=list)
 
 
-def extract(page: Page, *, fmt: str = "markdown", advanced: bool = False) -> Document:
+def extract(
+    page: Page, *, fmt: str = "markdown", advanced: bool = False, sanitize: bool = True
+) -> Document:
+    """Extract a page. With `sanitize` (SANITIZE_CONTENT), hidden elements and invisible
+    characters are removed first; see sanitize.py."""
+    report = Report()
+    html = page.html
+    if sanitize and page.content_type != "text/plain":
+        html, report.hidden_elements = strip_hidden_html(html)
+    doc = _extract(page, html, fmt=fmt, advanced=advanced)
+    if sanitize:
+        doc.content, n_content = strip_invisible(doc.content)
+        doc.title, n_title = strip_invisible(doc.title)
+        report.invisible_chars = n_content + n_title
+        report.suspicious_phrases = count_suspicious(doc.content)
+        if report:
+            note_sanitized(page.url, report.as_dict())
+    return doc
+
+
+def _extract(page: Page, html: str, *, fmt: str, advanced: bool) -> Document:
     if page.content_type == "text/plain":
-        return Document(url=page.url, title="", content=page.html.strip())
+        return Document(url=page.url, title="", content=html.strip())
 
     content = trafilatura.extract(
-        page.html,
+        html,
         url=page.url,
         output_format="markdown" if fmt == "markdown" else "txt",
         include_tables=True,
@@ -37,8 +59,8 @@ def extract(page: Page, *, fmt: str = "markdown", advanced: bool = False) -> Doc
     # extensive=False: take dates only from structured markup (meta tags, JSON-LD, <time>, the
     # URL). Extensive search guesses from free text and footers, which on reference pages
     # yields confident nonsense (docs.python.org's 3.14 notes came back as 2010-03-14).
-    meta = trafilatura.extract_metadata(page.html, default_url=page.url, extensive=False)
-    images, links = _images_and_links(page)
+    meta = trafilatura.extract_metadata(html, default_url=page.url, extensive=False)
+    images, links = _images_and_links(page.url, html)
     return Document(
         url=page.url,
         title=(meta.title if meta and meta.title else ""),
@@ -49,15 +71,15 @@ def extract(page: Page, *, fmt: str = "markdown", advanced: bool = False) -> Doc
     )
 
 
-def _images_and_links(page: Page) -> tuple[list[str], list[str]]:
+def _images_and_links(url: str, html: str) -> tuple[list[str], list[str]]:
     try:
-        tree = lxml.html.fromstring(page.html)
+        tree = lxml.html.fromstring(html)
     except (ValueError, lxml.etree.ParserError):
         return [], []
-    base = page.url
+    base = url
     base_tag = tree.find(".//base[@href]")
     if base_tag is not None:
-        base = urljoin(page.url, base_tag.get("href"))
+        base = urljoin(url, base_tag.get("href"))
 
     images = _unique(
         urljoin(base, src)
