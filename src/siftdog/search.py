@@ -20,13 +20,6 @@ def domain_matches(url: str, domains: list[str]) -> bool:
     return any(host == d or host.endswith("." + d) for d in (d.lower().strip() for d in domains))
 
 
-def provider_query(req: SearchRequest) -> str:
-    if not req.include_domains:
-        return req.query
-    sites = " OR ".join(f"site:{d}" for d in req.include_domains)
-    return f"{req.query} ({sites})" if len(req.include_domains) > 1 else f"{req.query} {sites}"
-
-
 def resolve_time_range(req: SearchRequest) -> str | None:
     if req.time_range or req.days is None:
         return req.time_range
@@ -54,12 +47,15 @@ class SearchService:
             else None
         )
         hits = await self.provider.search(
-            provider_query(req),
+            req.query,
             topic=req.topic,
             time_range=resolve_time_range(req),
             # Over-fetch so domain filtering and dead pages don't leave us short.
             max_results=max(req.max_results * 2, 10),
+            include_domains=req.include_domains or (),
+            exclude_domains=req.exclude_domains or (),
         )
+        # Providers restrict domains natively or with site: operators; filter again regardless.
         if req.include_domains:
             hits = [h for h in hits if domain_matches(h.url, req.include_domains)]
         if req.exclude_domains:

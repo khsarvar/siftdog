@@ -27,7 +27,7 @@ from .models import (
     SearchResponse,
 )
 from .operations import OperationError, run_crawl, run_extract, run_map, run_search
-from .providers import SearxngProvider
+from .providers import build_provider
 from .search import SearchService
 
 log = logging.getLogger(__name__)
@@ -42,12 +42,16 @@ async def service_context(settings: Settings) -> AsyncIterator[SearchService]:
     # User-supplied URLs get their own client whose transport refuses non-public
     # addresses at connect time; SearXNG is often on a private network, so it can't share.
     fetch_transport = None if settings.allow_private_networks else public_only_transport()
+    # Search APIs and SearXNG share one client: they're operator-configured endpoints, not
+    # caller-supplied URLs, so they don't go through the public-only fetch transport.
     async with (
         httpx.AsyncClient() as client,
         httpx.AsyncClient(transport=fetch_transport) as fetch_client,
     ):
         yield SearchService(
-            provider=SearxngProvider(client, settings.searxng_url),
+            provider=build_provider(
+                settings.search_providers, settings.provider_keys(), client, settings.searxng_url
+            ),
             fetcher=Fetcher(fetch_client, settings),
             answerer=AnswerGenerator(settings) if settings.answer_enabled else None,
         )

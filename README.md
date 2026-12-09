@@ -9,8 +9,9 @@
 **[Website](https://siftdog.com/) · [Benchmark](https://siftdog.com/benchmark/) · [Blog](https://siftdog.com/blog/) · [Hosted waitlist](https://siftdog.com/hosted/)**
 
 **Siftdog is an open-source web search, extract and crawl API for AI agents and LLM apps that you
-run on your own servers, MIT licensed, with a built-in MCP server.** It needs no search API key
-and has no per-search bill, and your queries and the pages you fetch stay on your infrastructure.
+run on your own servers, MIT licensed, with a built-in MCP server.** It works with no search API
+key through SearXNG, or with your own Brave, Exa, Parallel or Tavily key, falling back from one
+to the next. Searches still reach whichever engines or search APIs you configure.
 
 It speaks the [Tavily](https://tavily.com) API: the same `/search`, `/extract`, `/crawl` and
 `/map` endpoints with the same request and response shapes, so code written for Tavily
@@ -19,7 +20,7 @@ base URL. That works in both directions, so adopting Siftdog doesn't lock you in
 
 <!-- mcp-name: io.github.khsarvar/siftdog -->
 
-- **Search** through a [SearXNG](https://github.com/searxng/searxng) metasearch instance, with no search API keys
+- **Search** through a [SearXNG](https://github.com/searxng/searxng) metasearch instance with no API key, or through Brave, Exa, Parallel or Tavily with your own key, in a fallback chain
 - **Extraction** of clean markdown or text from web pages with [trafilatura](https://github.com/adbar/trafilatura)
 - **Ranking**: BM25 relevance blended with the upstream engine's order; `advanced` depth fetches each page and returns its most relevant chunks
 - **Answers** (`include_answer`) written by Claude from the retrieved results
@@ -180,8 +181,10 @@ differences: relevance scores come from BM25 rather than a neural reranker, `ins
 `/research` endpoint isn't implemented.
 
 ### Do I need a search API key?
-No. Search results come from SearXNG, which queries public search engines. The only optional
-key is `ANTHROPIC_API_KEY`, used when a request sets `include_answer`.
+No. By default search results come from SearXNG, which queries public search engines. If you
+want a licensed index instead, or a fallback when public engines block your IP, add your own
+key for Brave, Exa, Parallel or Tavily (see [Search providers](#search-providers)). The other
+optional key is `ANTHROPIC_API_KEY`, used when a request sets `include_answer`.
 
 ### Does it work with LangChain?
 Yes, through the official `langchain-tavily` package. Pass `api_base_url` pointing at your
@@ -237,9 +240,33 @@ All endpoints take JSON `POST` bodies and a `Authorization: Bearer <key>` header
 Differences from hosted Tavily: `instructions` (crawl/map) and `include_image_descriptions` are
 accepted but ignored; relevance scores come from BM25, not a neural reranker.
 
+## Search providers
+
+`SEARCH_PROVIDERS` lists the search backends in the order to try them. If one fails (bad key,
+quota, blocked IP) or finds nothing, the next one answers; if all fail, `/search` returns `502`
+naming each backend and why. Ranking, `advanced` chunk selection, domain filtering and answers
+work the same on every backend.
+
+| Name | Key | Notes |
+|---|---|---|
+| `searxng` (default) | none | Uses `SEARXNG_URL`. Public engines may rate-limit or CAPTCHA your IP. |
+| `brave` | `BRAVE_API_KEY` | Brave's own index. Domains restricted with `site:`. |
+| `exa` | `EXA_API_KEY` | Exa's own index; native domain, news and date filters. |
+| `parallel` | `PARALLEL_API_KEY` | Parallel's own index; native domain and date filters. |
+| `tavily` | `TAVILY_API_KEY` | Hosted Tavily, e.g. as a fallback while you migrate. |
+
+```bash
+SEARCH_PROVIDERS=brave,searxng   # Brave first, SearXNG if Brave fails
+BRAVE_API_KEY=...
+```
+
+The server refuses to start if a listed backend has no key. Image search (`include_images`)
+uses SearXNG or Tavily; the other backends return no images. Keys and queries are never logged.
+
 ## Configuration
 
-Environment variables (see `.env.example`): `API_KEYS`, `SEARXNG_URL`, `ANSWER_ENABLED`,
+Environment variables (see `.env.example`): `API_KEYS`, `SEARCH_PROVIDERS`, `SEARXNG_URL`,
+`BRAVE_API_KEY`, `EXA_API_KEY`, `PARALLEL_API_KEY`, `TAVILY_API_KEY`, `ANSWER_ENABLED`,
 `ANSWER_MODEL`, `ANSWER_EFFORT`, `FETCH_TIMEOUT`, `FETCH_CONCURRENCY`, `FETCH_MAX_BYTES`,
 `ALLOW_PRIVATE_NETWORKS`, `CRAWL_MAX_LIMIT`, `MCP_ALLOWED_HOSTS`.
 
