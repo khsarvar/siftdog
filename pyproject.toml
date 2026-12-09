@@ -4,15 +4,16 @@ build-backend = "hatchling.build"
 
 [project]
 name = "siftdog"
-version = "0.3.2"
-description = "Open-source web search, extract and crawl API for AI agents: self-hosted, MIT licensed, Tavily-compatible."
+version = "0.4.0"
+description = "Self-hosted web search, extract and crawl for AI agents: per-key policies, audit log, any search provider. Tavily-compatible, MIT licensed."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
 authors = [{ name = "Sarvar" }]
 keywords = [
-    "tavily", "tavily-alternative", "web-search-api", "search-api", "self-hosted",
-    "ai-agents", "llm", "rag", "searxng", "web-scraping", "crawler", "fastapi",
+    "ai-agents", "agent-tools", "web-search-api", "self-hosted", "mcp", "audit-log",
+    "prompt-injection", "access-control", "tavily", "tavily-alternative", "brave-search",
+    "exa", "searxng", "llm", "rag", "web-scraping", "crawler", "fastapi",
 ]
 classifiers = [
     "Development Status :: 3 - Alpha",

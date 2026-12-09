@@ -1,4 +1,4 @@
-# Siftdog — open-source web search API for AI agents, Tavily-compatible
+# Siftdog — self-hosted web search and fetch for AI agents
 
 [![CI](https://github.com/khsarvar/siftdog/actions/workflows/ci.yml/badge.svg)](https://github.com/khsarvar/siftdog/actions/workflows/ci.yml)
 [![Tavily client compatibility](https://github.com/khsarvar/siftdog/actions/workflows/compat.yml/badge.svg)](https://github.com/khsarvar/siftdog/actions/workflows/compat.yml)
@@ -6,72 +6,39 @@
 [![PyPI](https://img.shields.io/pypi/v/siftdog.svg)](https://pypi.org/project/siftdog/)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)
 
-**[Website](https://siftdog.com/) · [Benchmark](https://siftdog.com/benchmark/) · [Blog](https://siftdog.com/blog/) · [Hosted waitlist](https://siftdog.com/hosted/)**
+**[Website](https://siftdog.com/) · [Benchmark](https://siftdog.com/benchmark/) · [Blog](https://siftdog.com/blog/)**
 
-**Siftdog is an open-source web search, extract and crawl API for AI agents and LLM apps that you
-run on your own servers, MIT licensed, with a built-in MCP server.** It works with no search API
-key through SearXNG, or with your own Brave, Exa, Parallel or Tavily key, falling back from one
-to the next. Searches still reach whichever engines or search APIs you configure.
+**Siftdog is the web access layer you run for your AI agents: search, extract, crawl and map
+behind your own API keys, with per-key policies, an audit log, and any search provider.** It
+sits between your agents and the web. Each agent's key decides which domains it may reach,
+which endpoints it may call and how often; every request, page fetch and refusal is written to
+a JSON audit log; and page text is cleaned of hidden prompt-injection content before an agent
+reads it. MIT licensed, with a built-in MCP server.
 
-It speaks the [Tavily](https://tavily.com) API: the same `/search`, `/extract`, `/crawl` and
-`/map` endpoints with the same request and response shapes, so code written for Tavily
-(including the official Python SDK and the LangChain integration) works by changing only the
-base URL. That works in both directions, so adopting Siftdog doesn't lock you in.
+Search results come from SearXNG with no API key, or from your own Brave, Exa, Parallel or
+Tavily key, falling back from one to the next. The API is Tavily-compatible, so existing
+Tavily code and the official SDKs work by changing the base URL.
 
 <!-- mcp-name: io.github.khsarvar/siftdog -->
 
-- **Search** through a [SearXNG](https://github.com/searxng/searxng) metasearch instance with no API key, or through Brave, Exa, Parallel or Tavily with your own key, in a fallback chain
-- **Extraction** of clean markdown or text from web pages with [trafilatura](https://github.com/adbar/trafilatura)
-- **Ranking**: BM25 relevance blended with the upstream engine's order; `advanced` depth fetches each page and returns its most relevant chunks
-- **Answers** (`include_answer`) written by Claude from the retrieved results
-- **Crawling and site maps** with depth, breadth, limit and regex path/domain filters
-- **MCP server** for Claude Code, Claude Desktop, Cursor and other MCP clients, over HTTP at `/mcp` or stdio with `siftdog mcp`
+- **Per-key policy**: allowed and blocked domains (enforced on every result, fetch, redirect and crawled link), allowed endpoints, `include_answer` on or off, crawl size caps, per-minute and daily rate limits. [More](#per-key-policy)
+- **Audit log**: one JSON line per search, extract, crawl and map, from REST and MCP, with the key's name, every page fetched, and refusals. [More](#audit-log)
+- **Hidden-content cleaning**: drops hidden elements and invisible Unicode from page text, and flags instruction-like phrases. [More](#hidden-content-cleaning)
+- **Any search provider**: SearXNG (no key), Brave, Exa, Parallel or Tavily, in a fallback chain. [More](#search-providers)
+- **Extraction** of clean markdown or text with [trafilatura](https://github.com/adbar/trafilatura); **ranking** with BM25 blended with the engine's order; `advanced` depth returns each page's most relevant chunks
+- **Crawling and site maps** with depth, breadth, limit and path/domain filters
+- **Answers** (`include_answer`) written by Claude from the retrieved results, optional
+- **MCP server** for Claude Code, Claude Desktop, Cursor and other clients, over HTTP at `/mcp` or stdio with `siftdog mcp`; the same policies apply
 - **SSRF protection**: private and internal addresses are blocked, including via redirects and DNS rebinding
-- **MIT licensed**
-
-## Use it as a drop-in Tavily replacement
-
-Point the official Tavily clients at your Siftdog server with `api_base_url`. The key can be any
-string when auth is disabled, or one of your `API_KEYS`.
-
-```python
-from tavily import TavilyClient
-
-client = TavilyClient(api_key="your-siftdog-key", api_base_url="http://localhost:8000")
-results = client.search("latest python release", search_depth="advanced", max_results=5)
-pages = client.extract(urls=["https://en.wikipedia.org/wiki/Okapi_BM25"])
-```
-
-LangChain, through [`langchain-tavily`](https://github.com/tavily-ai/langchain-tavily):
-
-```python
-from langchain_tavily import TavilySearch
-
-search = TavilySearch(
-    max_results=5, tavily_api_key="your-siftdog-key", api_base_url="http://localhost:8000"
-)
-search.invoke({"query": "what is BM25 ranking"})
-```
-
-Tested with `tavily-python` 0.8.5 (search, extract, crawl, map; sync and async) and
-`langchain-tavily` 0.2.18 (search, extract). The
-[compatibility workflow](.github/workflows/compat.yml) reruns these checks
-([`tests/test_tavily_sdk.py`](tests/test_tavily_sdk.py)) every week against the latest client
-releases.
-
-**Compatibility policy:** the request and response shapes of the four endpoints stay
-Tavily-compatible. Anything Siftdog adds is an optional request field or an extra response field,
-which Tavily clients ignore.
+- **Tavily-compatible API**, so moving from hosted Tavily, or back, is a base-URL change
 
 ## Quick start
 
 ### Docker Compose (includes SearXNG)
 
-The full stack, with a SearXNG instance for `/search`, using the published image:
-
 ```bash
 git clone https://github.com/khsarvar/siftdog && cd siftdog
-cp .env.example .env          # optional: set API_KEYS and ANTHROPIC_API_KEY
+cp .env.example .env          # optional: API_KEYS, POLICY_FILE, AUDIT_LOG, SEARCH_PROVIDERS
 docker compose up
 ```
 
@@ -91,9 +58,10 @@ http://localhost:8000/docs.
 docker run -p 8000:8000 ghcr.io/khsarvar/siftdog
 ```
 
-`/extract`, `/crawl` and `/map` work on their own. For `/search`, point it at a SearXNG
-instance with the JSON format enabled: `-e SEARXNG_URL=http://your-searxng:8080`. Images are
-published for `linux/amd64` and `linux/arm64`, tagged `latest` and by version (`0.1.0`, `0.1`).
+`/extract`, `/crawl` and `/map` work on their own. For `/search`, either point it at a SearXNG
+instance with the JSON format enabled (`-e SEARXNG_URL=http://your-searxng:8080`) or use a
+search API key (`-e SEARCH_PROVIDERS=brave -e BRAVE_API_KEY=...`). Images are published for
+`linux/amd64` and `linux/arm64`, tagged `latest` and by version (`0.4.0`, `0.4`).
 
 ### pip
 
@@ -104,6 +72,38 @@ SEARXNG_URL=http://your-searxng:8080 siftdog --port 8000
 
 Configuration is read from environment variables or a `.env` file (see
 [Configuration](#configuration)).
+
+## Give each agent its own rules
+
+A policy file gives each agent its own key and limits, and the audit log records what it did:
+
+```toml
+# policy.toml  (POLICY_FILE=policy.toml)
+[default]
+blocked_domains = ["internal.example.com"]
+
+[keys.docs-agent]
+key = "replace-with-a-long-random-key"
+allowed_domains = ["docs.python.org", "github.com"]
+endpoints = ["search", "extract"]
+requests_per_minute = 30
+```
+
+```bash
+AUDIT_LOG=/var/log/siftdog/audit.jsonl
+```
+
+```json
+{"time": "2026-12-09T14:02:11.408Z", "event": "extract", "key": "docs-agent",
+ "urls": ["https://docs.python.org/3/whatsnew/3.14.html", "https://internal.example.com/"],
+ "results": ["https://docs.python.org/3/whatsnew/3.14.html"],
+ "failed": [{"url": "https://internal.example.com/", "error": "blocked by this key's domain policy"}],
+ "outcome": "ok", "status": 200, "duration_ms": 412}
+```
+
+`docs-agent` can search and read only those two sites, at most 30 times a minute; a request
+outside that gets `403` or `429`, and is logged too. See [Per-key policy](#per-key-policy) and
+[Audit log](#audit-log).
 
 ## Use with MCP clients (Claude, Cursor, ...)
 
@@ -117,8 +117,10 @@ claude mcp add --transport http siftdog http://localhost:8000/mcp \
   --header "Authorization: Bearer <key>"      # omit the header if API_KEYS is empty
 ```
 
+Tool calls get the policy of the key that opened the connection, and appear in the audit log.
+
 **Or run it locally over stdio** with [uv](https://docs.astral.sh/uv/), no server needed.
-`SEARXNG_URL` is only needed for `siftdog_search`:
+`SEARXNG_URL` (or a search API key) is only needed for `siftdog_search`:
 
 ```bash
 claude mcp add siftdog -e SEARXNG_URL=http://your-searxng:8080 -- uvx siftdog mcp
@@ -142,36 +144,92 @@ take the same command as JSON:
 API keys work as for the REST API: send `Authorization: Bearer <key>`, or append
 `?api_key=<key>` to the URL for clients that can't set headers (URLs can end up in logs, so
 prefer the header). The HTTP endpoint only answers requests addressed to `localhost` unless you
-list your hostname in `MCP_ALLOWED_HOSTS`.
+list your hostname in `MCP_ALLOWED_HOSTS`. Over stdio, the `[default]` policy applies.
 
-## Siftdog vs Tavily, Firecrawl and crw
+## Migrate from Tavily
 
-| | Siftdog | [Tavily](https://tavily.com) | [Firecrawl](https://github.com/firecrawl/firecrawl) | [crw](https://github.com/fastcrw/crw) |
-|---|---|---|---|---|
-| License | MIT | Proprietary (hosted service) | AGPL-3.0 | AGPL-3.0 |
-| Self-hosted | Yes | No | Yes | Yes (also a managed API) |
-| Tavily-compatible API | Yes | — | No (own API) | No (own API) |
-| Search source | SearXNG metasearch | Proprietary | — | SearXNG (bundled) |
-| JavaScript rendering | No (static HTML) | — | Yes | Yes (Lightpanda, Chrome fallback) |
-| MCP server | Yes (HTTP and stdio) | Yes | Yes | Yes |
-| Language | Python | — | TypeScript | Rust |
+Point the official Tavily clients at your Siftdog server with `api_base_url`. The key can be any
+string when auth is disabled, or one of your keys.
+
+```python
+from tavily import TavilyClient
+
+client = TavilyClient(api_key="your-siftdog-key", api_base_url="http://localhost:8000")
+results = client.search("latest python release", search_depth="advanced", max_results=5)
+pages = client.extract(urls=["https://en.wikipedia.org/wiki/Okapi_BM25"])
+```
+
+LangChain, through [`langchain-tavily`](https://github.com/tavily-ai/langchain-tavily):
+
+```python
+from langchain_tavily import TavilySearch
+
+search = TavilySearch(
+    max_results=5, tavily_api_key="your-siftdog-key", api_base_url="http://localhost:8000"
+)
+search.invoke({"query": "what is BM25 ranking"})
+```
+
+To keep Tavily's index while you move, set `SEARCH_PROVIDERS=tavily` (or `tavily,searxng`) with
+your `TAVILY_API_KEY`: your agents get Siftdog's policies and audit log, and results still come
+from Tavily.
+
+Tested with `tavily-python` 0.8.5 (search, extract, crawl, map; sync and async) and
+`langchain-tavily` 0.2.18 (search, extract). The
+[compatibility workflow](.github/workflows/compat.yml) reruns these checks
+([`tests/test_tavily_sdk.py`](tests/test_tavily_sdk.py)) every week against the latest client
+releases.
+
+**Compatibility policy:** the request and response shapes of the four endpoints stay
+Tavily-compatible. Anything Siftdog adds is an optional request field or an extra response field,
+which Tavily clients ignore.
+
+## How Siftdog compares
+
+Siftdog isn't a search index. Hosted search APIs such as Tavily, Exa, Parallel and Brave run
+their own indexes and serve them from their servers; Siftdog runs on yours and can use any of
+them as its search backend, or SearXNG with no key. What it adds is the part you control: which
+agent may reach what, a record of what each one fetched, and cleaned page text.
+
+| | Siftdog | [Firecrawl](https://github.com/firecrawl/firecrawl) | [crw](https://github.com/fastcrw/crw) |
+|---|---|---|---|
+| License | MIT | AGPL-3.0 | AGPL-3.0 |
+| Self-hosted | Yes | Yes | Yes (also a managed API) |
+| Search source | SearXNG, or your Brave, Exa, Parallel or Tavily key | — | SearXNG (bundled) |
+| Tavily-compatible API | Yes | No (own API) | No (own API) |
+| JavaScript rendering | No (static HTML) | Yes | Yes (Lightpanda, Chrome fallback) |
+| MCP server | Yes (HTTP and stdio) | Yes | Yes |
+| Language | Python | TypeScript | Rust |
 
 Measured results: [Siftdog vs Tavily search benchmark](https://siftdog.com/benchmark/)
 (reproducible with [`bench/`](bench/)).
 
-**When to pick something else:** if you'd rather not run infrastructure, or you want Tavily's
-neural reranking, use hosted Tavily. If you need JavaScript-rendered pages or a scraping
-platform with more features, look at Firecrawl or crw. Siftdog is for teams that want a web
-search API on their own servers, under a permissive license, with the option to keep or drop
-Tavily-compatible clients.
+**When to pick something else:** if you'd rather not run infrastructure, call a hosted search
+API directly. If you need JavaScript-rendered pages or a scraping platform with more features,
+look at Firecrawl or crw. Siftdog is for teams that want their agents' web access on their own
+servers, under their own rules and logs, without being tied to one search provider.
 
 ## FAQ
 
 ### What is Siftdog?
-Siftdog is an open-source web search and extraction API for AI agents that runs on
-infrastructure you control. It uses SearXNG for search results, trafilatura for content
-extraction and BM25 for relevance ranking, and serves a Tavily-compatible API (`/search`,
-`/extract`, `/crawl`, `/map`) plus an MCP server.
+A self-hosted service that gives AI agents web search, page extraction, crawling and site maps,
+behind API keys you issue. Each key has its own policy (domains, endpoints, rate limits), every
+operation goes to an audit log, and fetched text is cleaned of hidden content. Search comes from
+SearXNG or your own Brave, Exa, Parallel or Tavily key. It serves a Tavily-compatible REST API
+and an MCP server.
+
+### How is it different from Tavily, Exa or Parallel?
+Those are hosted search APIs with their own indexes. Siftdog runs on your servers and uses one
+of them, or SearXNG, as its search backend. Your agents talk to Siftdog with keys you issue, so
+the domain rules, rate limits and audit log are yours, and you can change or combine search
+providers without touching agent code.
+
+### Does it stop prompt injection?
+It removes one common carrier: text hidden from human readers (hidden elements, zero-size or
+off-screen text, invisible Unicode) that a model would still read. Instruction-like phrases in
+visible text are flagged in the audit log, not removed. Stylesheet-hidden text and JavaScript
+changes aren't detected, so treat fetched text as untrusted data. See
+[Hidden-content cleaning](#hidden-content-cleaning).
 
 ### Is Siftdog a drop-in replacement for Tavily?
 For the four core endpoints, yes. The request and response fields match Tavily's, and the
@@ -186,10 +244,6 @@ want a licensed index instead, or a fallback when public engines block your IP, 
 key for Brave, Exa, Parallel or Tavily (see [Search providers](#search-providers)). The other
 optional key is `ANTHROPIC_API_KEY`, used when a request sets `include_answer`.
 
-### Does it work with LangChain?
-Yes, through the official `langchain-tavily` package. Pass `api_base_url` pointing at your
-Siftdog server, as in the example above.
-
 ### Does Siftdog have an MCP server?
 Yes. The API server exposes MCP over Streamable HTTP at `/mcp`, and `uvx siftdog mcp` runs it
 over stdio for local clients such as Claude Desktop and Cursor. See
@@ -201,9 +255,9 @@ others), and those engines rate-limit or CAPTCHA an IP that sends many searches.
 engine is failing, Siftdog returns `502` with the engines and reasons, for example
 `failing engines: brave (Suspended: too many requests), duckduckgo (CAPTCHA)`, rather than an
 empty result list your agent would mistake for "nothing found". Engines recover on their own,
-from minutes to about a day. If some engines still work, you get their results and the server
-logs which engines were down. To reduce blocking, enable more engines in
-`docker/searxng/settings.yml` and avoid bursts of identical searches.
+from minutes to about a day. To avoid it, add a search API key after SearXNG
+(`SEARCH_PROVIDERS=searxng,brave`) so searches fall back when engines are blocked, or enable
+more engines in `docker/searxng/settings.yml`.
 
 ### Is it safe to expose Siftdog on a public server?
 Set `API_KEYS` (or a [`POLICY_FILE`](#per-key-policy)) so only your clients can call it. `/extract` and `/crawl` fetch caller-supplied
@@ -212,8 +266,8 @@ at connect time against the exact address used, which also stops DNS rebinding.
 
 ### Can I run it without Docker?
 Yes: `pip install siftdog`, then run `siftdog` with `SEARXNG_URL` pointing at any SearXNG
-instance with the JSON output format enabled. `/extract`, `/crawl` and `/map` work without
-SearXNG.
+instance with the JSON output format enabled, or with a search API key. `/extract`, `/crawl`
+and `/map` work without either.
 
 ## Local development
 
