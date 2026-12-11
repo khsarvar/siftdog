@@ -6,7 +6,7 @@ SearXNG needs no key. Brave, Exa, Parallel and Tavily use the operator's own API
 backend fails or finds nothing. Queries and API keys are never logged."""
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
@@ -69,14 +69,21 @@ def site_query(query: str, include_domains: Sequence[str]) -> str:
 
 
 async def request_json(
-    client: httpx.AsyncClient, name: str, method: str, url: str, **kwargs: Any
+    client: httpx.AsyncClient,
+    name: str,
+    method: str,
+    url: str,
+    *,
+    rejects_key: Callable[[httpx.Response], bool] | None = None,
+    **kwargs: Any,
 ) -> Any:
-    """One API call; every failure becomes a ProviderError naming the backend, never the query."""
+    """One API call; every failure becomes a ProviderError naming the backend, never the query.
+    `rejects_key` spots a backend's own bad-key reply when it isn't a 401 or 403."""
     try:
         resp = await client.request(method, url, timeout=TIMEOUT, **kwargs)
     except httpx.HTTPError as e:
         raise ProviderError(f"{name} request failed: {type(e).__name__}") from e
-    if resp.status_code in (401, 403):
+    if resp.status_code in (401, 403) or (rejects_key is not None and rejects_key(resp)):
         raise ProviderError(f"{name} rejected the API key (HTTP {resp.status_code})")
     if resp.status_code == 429:
         raise ProviderError(f"{name} rate limit or quota exceeded (HTTP 429)")
@@ -209,6 +216,7 @@ class BraveProvider:
                 self.URL,
                 params={**params, "offset": offset},
                 headers=self._headers,
+                rejects_key=self._rejects_key,
             )
             results = (data.get("web") or {}).get("results") or []
             for r in results:
@@ -226,6 +234,24 @@ class BraveProvider:
             if len(results) < self._PAGE or len(hits) >= max_results:
                 break
         return hits[:max_results]
+
+    @staticmethod
+    def _rejects_key(resp: httpx.Response) -> bool:
+        """Brave answers an invalid key with HTTP 422 and code SUBSCRIPTION_TOKEN_INVALID."""
+        if resp.status_code != 422:
+            return False
+        try:
+            body = resp.json()
+        except ValueError:
+            return False
+        error = body.get("error") if isinstance(body, dict) else None
+        if not isinstance(error, dict):
+            return False
+        meta = error.get("meta") if isinstance(error.get("meta"), dict) else {}
+        return (
+            error.get("code") == "SUBSCRIPTION_TOKEN_INVALID"
+            or meta.get("component") == "authentication"
+        )
 
     async def images(self, query: str, *, max_results: int) -> list[str]:
         return []  # not supported yet; images are best-effort

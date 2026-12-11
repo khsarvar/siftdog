@@ -61,7 +61,7 @@ docker run -p 8000:8000 ghcr.io/khsarvar/siftdog
 `/extract`, `/crawl` and `/map` work on their own. For `/search`, either point it at a SearXNG
 instance with the JSON format enabled (`-e SEARXNG_URL=http://your-searxng:8080`) or use a
 search API key (`-e SEARCH_PROVIDERS=brave -e BRAVE_API_KEY=...`). Images are published for
-`linux/amd64` and `linux/arm64`, tagged `latest` and by version (`0.4.0`, `0.4`).
+`linux/amd64` and `linux/arm64`, tagged `latest` and by version (`0.4.1`, `0.4`).
 
 ### pip
 

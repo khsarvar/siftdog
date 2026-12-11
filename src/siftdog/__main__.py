@@ -25,6 +25,14 @@ def run_mcp_stdio() -> None:
     anyio.run(main)
 
 
+def configure_logging() -> None:
+    """INFO to stderr, which matters for `mcp`: stdout carries the protocol. httpx logs every
+    request URL at INFO, and Brave and SearXNG take the query in the URL, so httpx stays at
+    WARNING: queries are never logged."""
+    logging.basicConfig(level=logging.INFO)
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run the Siftdog API server.")
     parser.add_argument(
@@ -37,8 +45,7 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     args = parser.parse_args()
-    # Logs go to stderr, which matters for `mcp`: stdout carries the protocol.
-    logging.basicConfig(level=logging.INFO)
+    configure_logging()
     if args.command == "mcp":
         run_mcp_stdio()
     else:
