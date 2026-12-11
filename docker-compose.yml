@@ -21,6 +21,9 @@ services:
       - ./docker/searxng/settings.yml:/etc/searxng/settings.yml:ro
     environment:
       SEARXNG_SECRET: ${SEARXNG_SECRET:-change-me}
+      # The image listens on "::" by default, which fails on hosts without IPv6 ("Address family
+      # not supported by protocol"). The Compose network is IPv4, so listen there.
+      GRANIAN_HOST: 0.0.0.0
     # Not published to the host by default; uncomment to debug SearXNG directly.
     # ports:
     #   - "8080:8080"
