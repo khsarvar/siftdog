@@ -7,6 +7,7 @@ written to the audit log when one is configured.
 """
 
 import asyncio
+import logging
 import re
 import time
 
@@ -31,6 +32,8 @@ from .models import (
 from .policy import UNRESTRICTED, Policy, domain_in
 from .providers import ProviderError
 from .search import SearchService
+
+log = logging.getLogger(__name__)
 
 
 class OperationError(Exception):
@@ -90,6 +93,9 @@ async def _search(
     try:
         results, images = await service.search(req, policy)
     except ProviderError as e:
+        # Log it too: with a single backend there is no fallback chain to log the reason.
+        # ProviderError messages name the backend and status, never the query or the key.
+        log.warning("search failed: %s", e)
         raise OperationError(502, str(e)) from e
 
     answer = None

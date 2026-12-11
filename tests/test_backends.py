@@ -201,6 +201,36 @@ async def test_network_errors_become_provider_errors():
         await run(BraveProvider(client, KEY))
 
 
+async def test_brave_invalid_key_422_reads_as_a_rejected_key():
+    # What Brave actually returns for a bad X-Subscription-Token (checked live, Dec 2026).
+    body = {
+        "type": "ErrorResponse",
+        "error": {
+            "code": "SUBSCRIPTION_TOKEN_INVALID",
+            "detail": "The provided subscription token is invalid.",
+            "meta": {"component": "authentication"},
+            "status": 422,
+        },
+    }
+    client, _ = recording(reply(422, body))
+    with pytest.raises(ProviderError) as exc:
+        await run(BraveProvider(client, KEY))
+    assert str(exc.value) == "Brave rejected the API key (HTTP 422)"
+
+
+@pytest.mark.parametrize(
+    "responder",
+    [
+        reply(422, {"error": {"code": "VALIDATION", "meta": {"component": "query"}}}),
+        lambda request: httpx.Response(422, text="not json"),
+    ],
+)
+async def test_brave_other_422_stays_a_plain_http_error(responder):
+    client, _ = recording(responder)
+    with pytest.raises(ProviderError, match="^Brave returned HTTP 422$"):
+        await run(BraveProvider(client, KEY))
+
+
 # Fallback
 
 
@@ -311,6 +341,18 @@ def test_search_endpoint_returns_502_naming_each_failed_provider():
         resp = api.post("/search", json={"query": "q"})
     assert resp.status_code == 502
     assert "Brave rejected the API key" in resp.json()["detail"]["error"]
+
+
+def test_search_failure_with_a_single_provider_is_logged(caplog):
+    settings = Settings(allow_private_networks=True, _env_file=None)
+    fetcher = Fetcher(httpx.AsyncClient(transport=mock_transport()), settings)
+    single = Stub("tavily", error="Tavily rejected the API key (HTTP 401)")
+    app = create_app(settings, SearchService(single, fetcher, None))
+    with caplog.at_level(logging.WARNING, logger="siftdog.operations"), TestClient(app) as api:
+        resp = api.post("/search", json={"query": "private-query-text"})
+    assert resp.status_code == 502
+    assert "search failed: Tavily rejected the API key (HTTP 401)" in caplog.text
+    assert "private-query-text" not in caplog.text
 
 
 async def test_searxng_http_errors_do_not_include_the_query():
