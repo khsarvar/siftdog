@@ -12,7 +12,7 @@ from .extract import Document, extract
 from .fetch import Fetcher, FetchError
 from .models import SearchRequest, SearchResult
 from .policy import UNRESTRICTED, Policy, RateLimiter
-from .providers import Hit, SearchProvider
+from .providers import Hit, ProviderError, SearchProvider
 from .rank import best_chunks, bm25_scores, combine_scores
 from .sanitize import clean_text
 
@@ -54,34 +54,46 @@ class SearchService:
         self, req: SearchRequest, policy: Policy = UNRESTRICTED
     ) -> tuple[list[SearchResult], list[str]]:
         images_task = (
-            asyncio.create_task(self.provider.images(req.query, max_results=req.max_results or 5))
+            asyncio.create_task(self._images(req.query, req.max_results or 5))
             if req.include_images
             else None
         )
-        hits = await self.provider.search(
-            req.query,
-            topic=req.topic,
-            time_range=resolve_time_range(req),
-            # Over-fetch so domain filtering and dead pages don't leave us short.
-            max_results=max(req.max_results * 2, 10),
-            include_domains=req.include_domains or (),
-            exclude_domains=req.exclude_domains or (),
-        )
-        # Providers restrict domains natively or with site: operators; filter again regardless.
-        if req.include_domains:
-            hits = [h for h in hits if domain_matches(h.url, req.include_domains)]
-        if req.exclude_domains:
-            hits = [h for h in hits if not domain_matches(h.url, req.exclude_domains)]
-        hits = [h for h in hits if policy.allows_url(h.url)][: req.max_results]
+        try:
+            hits = await self.provider.search(
+                req.query,
+                topic=req.topic,
+                time_range=resolve_time_range(req),
+                # Over-fetch so domain filtering and dead pages don't leave us short.
+                max_results=max(req.max_results * 2, 10),
+                include_domains=req.include_domains or (),
+                exclude_domains=req.exclude_domains or (),
+            )
+            # Providers restrict domains natively or with site: operators; filter again regardless.
+            if req.include_domains:
+                hits = [h for h in hits if domain_matches(h.url, req.include_domains)]
+            if req.exclude_domains:
+                hits = [h for h in hits if not domain_matches(h.url, req.exclude_domains)]
+            hits = [h for h in hits if policy.allows_url(h.url)][: req.max_results]
 
-        results = await self._build_results(req, hits, policy)
-        images: list[str] = []
-        if images_task:
-            try:
-                images = [u for u in await images_task if policy.allows_url(u)]
-            except Exception:  # images are best-effort; never fail the search over them
-                log.exception("image search failed")
+            results = await self._build_results(req, hits, policy)
+        except BaseException:
+            if images_task:
+                images_task.cancel()  # nothing will await it now
+            raise
+        images = [u for u in await images_task if policy.allows_url(u)] if images_task else []
         return results, images
+
+    async def _images(self, query: str, max_results: int) -> list[str]:
+        """Images are best-effort: a failure is logged and gives no images, never a failed
+        search. A provider's error is logged as its message only, which names the backend and
+        never the query."""
+        try:
+            return await self.provider.images(query, max_results=max_results)
+        except ProviderError as e:
+            log.warning("image search failed: %s", e)
+        except Exception:
+            log.exception("image search failed")
+        return []
 
     async def _build_results(
         self, req: SearchRequest, hits: list[Hit], policy: Policy

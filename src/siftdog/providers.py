@@ -168,11 +168,12 @@ class SearxngProvider:
             )
             resp.raise_for_status()
             data = resp.json()
+        # Not str(e), and not chained (a traceback prints the cause): httpx messages include the
+        # request URL, which carries the query.
         except httpx.HTTPStatusError as e:
-            raise ProviderError(f"SearXNG returned HTTP {e.response.status_code}") from e
+            raise ProviderError(f"SearXNG returned HTTP {e.response.status_code}") from None
         except (httpx.HTTPError, ValueError) as e:
-            # Not str(e): httpx messages include the request URL, which carries the query.
-            raise ProviderError(f"SearXNG request failed: {type(e).__name__}") from e
+            raise ProviderError(f"SearXNG request failed: {type(e).__name__}") from None
         failed = [
             f"{entry[0]} ({entry[1]})" if len(entry) > 1 else str(entry[0])
             for entry in data.get("unresponsive_engines") or []

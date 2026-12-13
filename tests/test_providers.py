@@ -1,4 +1,6 @@
+import asyncio
 import logging
+import traceback
 
 import httpx
 import pytest
@@ -8,6 +10,7 @@ from fastapi.testclient import TestClient
 from siftdog.app import create_app
 from siftdog.config import Settings
 from siftdog.fetch import Fetcher
+from siftdog.models import SearchRequest
 from siftdog.providers import ProviderError, SearxngProvider
 from siftdog.search import SearchService
 
@@ -83,3 +86,60 @@ def test_search_endpoint_returns_502_when_engines_fail():
         resp = client.post("/search", json={"query": "q"})
     assert resp.status_code == 502
     assert "failing engines: brave (Suspended: too many requests)" in resp.json()["detail"]["error"]
+
+
+def searxng_service(handler) -> SearchService:
+    """SearchService over SearXNG alone, the default: a single provider is used bare, without
+    FallbackProvider's error handling."""
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    settings = Settings(allow_private_networks=True, _env_file=None)
+    fetcher = Fetcher(httpx.AsyncClient(transport=mock_transport()), settings)
+    return SearchService(SearxngProvider(client, "http://sx"), fetcher, None)
+
+
+def failing_on_images(request: httpx.Request) -> httpx.Response:
+    """A SearXNG whose web search works and whose image search returns HTTP 500."""
+    if request.url.params.get("categories") == "images":
+        return httpx.Response(500)
+    page = int(request.url.params.get("pageno", 1))
+    return httpx.Response(200, json={"results": [result(1)] if page == 1 else []})
+
+
+async def test_searxng_errors_do_not_carry_the_request_url():
+    # httpx's errors name the request URL, which carries the query; a traceback of the
+    # ProviderError would print such an error as its cause.
+    client = httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(500)))
+    with pytest.raises(ProviderError) as exc:
+        await search(SearxngProvider(client, "http://sx"), query="private-query-text")
+    printed = "".join(traceback.format_exception(exc.value))
+    assert "HTTPStatusError" not in printed and "/search?q=" not in printed
+
+
+async def test_failed_image_search_keeps_the_query_out_of_the_log(caplog):
+    service = searxng_service(failing_on_images)
+    with caplog.at_level(logging.INFO, logger="siftdog"):  # the server logs at INFO
+        req = SearchRequest(query="private-query-text", include_images=True)
+        results, images = await service.search(req)
+    assert "private-query-text" not in caplog.text
+    assert "image search failed: SearXNG returned HTTP 500" in caplog.text
+    assert len(results) == 1 and images == []  # images are best-effort
+
+
+async def test_a_failed_search_cancels_its_image_search():
+    # Left running, the image search would fail with nothing to await it, and asyncio would log
+    # "Task exception was never retrieved" with its traceback.
+    cancelled = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.params.get("categories") == "images":
+            try:
+                await asyncio.Event().wait()  # still running when the web search fails
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+        await asyncio.sleep(0.01)  # lets the image search start first
+        return httpx.Response(500)
+
+    with pytest.raises(ProviderError):
+        await searxng_service(handler).search(SearchRequest(query="q", include_images=True))
+    await asyncio.wait_for(cancelled.wait(), 1)
