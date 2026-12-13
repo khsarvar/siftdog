@@ -35,6 +35,15 @@ async def call(client: Client, tool: str, args: dict) -> tuple[str, bool]:
     return result.content[0].text, result.is_error
 
 
+@pytest.mark.parametrize("sanitize", [True, False])
+async def test_instructions_mention_cleaning_only_when_it_is_on(hits, sanitize):
+    s = settings(sanitize_content=sanitize)
+    svc = service(hits, s)
+    async with Client(build_mcp(lambda: svc, s)) as client:
+        assert client.instructions.startswith("Siftdog is the web search and fetch server")
+        assert ("hidden elements" in client.instructions) is sanitize
+
+
 async def test_lists_read_only_tools(mcp_client):
     async with mcp_client as client:
         tools = (await client.list_tools()).tools
