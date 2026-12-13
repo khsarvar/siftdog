@@ -2,19 +2,19 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.khsarvar/siftdog",
   "title": "Siftdog",
-  "description": "Self-hosted web search, extract, crawl and map for AI agents, with policies and an audit log.",
+  "description": "Self-hosted web search and fetch for AI agents, with per-agent rules and an audit log of every page.",
   "repository": {
     "url": "https://github.com/khsarvar/siftdog",
     "source": "github"
   },
   "websiteUrl": "https://siftdog.com/",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "packages": [
     {
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "siftdog",
-      "version": "0.5.0",
+      "version": "0.5.1",
       "transport": {
         "type": "stdio"
       },
