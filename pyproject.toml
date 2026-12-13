@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "siftdog"
-version = "0.5.1"
+version = "0.5.2"
 description = "Self-hosted web search and fetch server for AI agents, with per-agent rules and an audit log of every page. Removes hidden page text. Tavily-compatible API and MCP over SearXNG, Brave, Exa, Parallel or Tavily."
 readme = "README.md"
 license = "MIT"
