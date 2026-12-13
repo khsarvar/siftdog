@@ -1,5 +1,6 @@
 """Audit log: one JSON line per operation with the key name, request, fetches and outcome."""
 
+import hashlib
 import json
 
 import httpx
@@ -58,8 +59,9 @@ def test_search_record_has_key_query_scope_fetches_and_results(audited_client, t
     assert rec["outcome"] == "ok" and rec["status"] == 200
     assert rec["query"] == "install example"
     assert rec["include_domains"] == ["docs.example.com"]  # effective scope after policy
-    assert rec["results"] == [r["url"] for r in resp.json()["results"]]
-    assert {f["url"] for f in rec["fetches"]} == set(rec["results"])  # advanced read each page
+    returned_urls = [r["url"] for r in rec["results"]]
+    assert returned_urls == [r["url"] for r in resp.json()["results"]]
+    assert {f["url"] for f in rec["fetches"]} == set(returned_urls)  # advanced read each page
     assert all(f["outcome"] == "ok" for f in rec["fetches"])
     assert rec["time"].endswith("Z") and isinstance(rec["duration_ms"], int)
     assert "k-docs" not in (tmp_path / "audit.jsonl").read_text()  # the key itself never
@@ -90,7 +92,7 @@ def test_extract_records_blocked_urls_and_redirects(audited_client, tmp_path):
         api.post("/extract", json={"urls": urls}, headers=AUTH)
     (rec,) = records(tmp_path / "audit.jsonl")
     assert rec["event"] == "extract" and rec["urls"] == urls
-    assert rec["results"] == ["https://docs.example.com/moved"]
+    assert [r["url"] for r in rec["results"]] == ["https://docs.example.com/moved"]
     assert {f["url"]: f["error"] for f in rec["failed"]} == {
         "https://other.org/x": BLOCKED,
         "https://docs.example.com/hop": BLOCKED,
@@ -161,5 +163,74 @@ def test_stdout_and_stderr_sinks(capsys):
     assert json.loads(out.err) == {"event": "map"}
 
 
-def test_audit_log_off_by_default():
+def sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def test_records_hash_the_exact_text_returned_for_each_page(audited_client, tmp_path):
+    with audited_client() as api:
+        extracted = api.post(
+            "/extract", json={"urls": ["https://docs.example.com/install"]}, headers=AUTH
+        ).json()
+        searched = api.post(
+            "/search",
+            json={"query": "install", "search_depth": "advanced", "include_raw_content": True},
+            headers=AUTH,
+        ).json()
+        crawled = api.post(
+            "/crawl", json={"url": "https://docs.example.com/", "limit": 2}, headers=AUTH
+        ).json()
+    extract_rec, search_rec, crawl_rec = records(tmp_path / "audit.jsonl")
+
+    (page,) = extracted["results"]
+    assert extract_rec["results"] == [{"url": page["url"], "sha256": sha256(page["raw_content"])}]
+    assert search_rec["results"] == [
+        {
+            "url": r["url"],
+            "sha256": sha256(r["content"]),  # the passages the agent was given
+            "raw_sha256": sha256(r["raw_content"]),
+        }
+        for r in searched["results"]
+    ]
+    assert crawl_rec["results"] == [
+        {"url": r["url"], "sha256": sha256(r["raw_content"])} for r in crawled["results"]
+    ]
+
+
+def test_basic_search_hashes_the_snippet_without_raw_hash(audited_client, tmp_path, hits):
+    with audited_client() as api:
+        resp = api.post("/search", json={"query": "install"}, headers=AUTH).json()
+    (rec,) = records(tmp_path / "audit.jsonl")
+    assert rec["results"] == [
+        {"url": r["url"], "sha256": sha256(r["content"])} for r in resp["results"]
+    ]
+
+
+def test_audit_log_on_by_default_to_stdout():
+    audit = AuditLog.from_settings(Settings(_env_file=None))
+    assert audit is not None and audit.path == "-" and audit.destination == "stdout"
+
+
+@pytest.mark.parametrize(
+    ("value", "path"),
+    [
+        ("", "-"),  # a blank AUDIT_LOG= in an older .env keeps the default
+        ("  ", "-"),
+        ("stdout", "-"),
+        ("STDERR", "stderr"),
+        ("/var/log/siftdog/audit.jsonl", "/var/log/siftdog/audit.jsonl"),
+        ("off", None),
+        ("Off", None),
+        ("false", None),
+    ],
+)
+def test_audit_log_destinations(value, path):
+    audit = AuditLog.from_settings(Settings(audit_log=value, _env_file=None))
+    assert (audit.path if audit else None) == path
+
+
+def test_audit_log_read_from_the_environment(monkeypatch):
+    monkeypatch.setenv("AUDIT_LOG", "off")
     assert AuditLog.from_settings(Settings(_env_file=None)) is None
+    monkeypatch.setenv("AUDIT_LOG", "")
+    assert AuditLog.from_settings(Settings(_env_file=None)).path == "-"

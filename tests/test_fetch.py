@@ -1,7 +1,10 @@
+import gc
+
 import httpcore
 import httpx
 import pytest
 
+from siftdog import __version__
 from siftdog.config import Settings
 from siftdog.extract import extract
 from siftdog.fetch import Fetcher, FetchError, Page, PublicOnlyBackend, public_only_transport
@@ -34,6 +37,41 @@ async def test_rejects_binary_content():
 
     with pytest.raises(FetchError, match="content type"):
         await fetcher(handler).fetch("http://93.184.216.34/doc.pdf")
+
+
+async def test_user_agent_names_the_running_version():
+    agents = []
+
+    def handler(request):
+        agents.append(request.headers["user-agent"])
+        return httpx.Response(200, html="<p>hi</p>")
+
+    await fetcher(handler).fetch("http://93.184.216.34/")
+    assert agents == [f"siftdog/{__version__} (+https://siftdog.com/)"]
+
+
+def live_lxml_documents() -> int:
+    gc.collect()
+    return sum(
+        1
+        for o in gc.get_objects()
+        if type(o).__name__ == "_Document" and type(o).__module__ == "lxml.etree"
+    )
+
+
+def test_extract_keeps_no_parsed_page_alive():
+    """Extraction runs in worker threads. If anything from the parsed page outlived the call
+    (lxml's "smart" strings keep their element, and urljoin caches its arguments), the page
+    would be freed later on another thread, racing libxml2 in the thread that parsed it."""
+    html = (
+        '<html><body><a href="http://other.example/x">x</a><a href="/a">a</a>'
+        '<img src="http://cdn.example/i.png"><img src="/i.png"><p>text</p></body></html>'
+    )
+    before = live_lxml_documents()
+    doc = extract(Page(url="https://site.example/", html=html, content_type="text/html"))
+    assert live_lxml_documents() <= before
+    assert doc.links == ["http://other.example/x", "https://site.example/a"]
+    assert all(type(v) is str for v in [*doc.links, *doc.images])
 
 
 def test_extract_resolves_links_and_images():

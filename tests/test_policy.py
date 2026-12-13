@@ -3,6 +3,7 @@ endpoint over REST and MCP."""
 
 import hashlib
 from datetime import date
+from pathlib import Path
 
 import httpx
 import pytest
@@ -57,7 +58,26 @@ def auth(key: str) -> dict:
     return {"Authorization": f"Bearer {key}"}
 
 
+ROOT = Path(__file__).resolve().parent.parent
+
 # Loading and resolving
+
+
+@pytest.mark.parametrize("name", ["policy.example.toml", "docker/policy.toml"])
+def test_shipped_policy_files_load(name):
+    path = ROOT / name
+    if not path.exists():  # the sdist ships the tests without the Docker files
+        pytest.skip(f"{name} isn't in this checkout")
+    PolicySet.load(["some-key"], str(path))
+
+
+def test_compose_policy_has_no_keys_of_its_own():
+    """docker compose must fail closed until the operator sets API_KEYS: a key written in the
+    repository's policy file would be the same, publicly known key on every install."""
+    path = ROOT / "docker/policy.toml"
+    if not path.exists():
+        pytest.skip("docker/policy.toml isn't in this checkout")
+    assert not PolicySet.load([], str(path)).auth_required
 
 
 def test_key_sections_inherit_default_and_api_keys_get_default(tmp_path):

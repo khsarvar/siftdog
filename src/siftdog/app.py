@@ -93,11 +93,17 @@ class RequireApiKey:
         return parse_qs(scope.get("query_string", b"").decode()).get("api_key", [None])[0]
 
 
-def create_app(settings: Settings | None = None, service: SearchService | None = None) -> FastAPI:
-    """Build the app. Tests inject `service` (with fake provider/fetcher) to stay offline."""
+def create_app(
+    settings: Settings | None = None,
+    service: SearchService | None = None,
+    policies: PolicySet | None = None,
+) -> FastAPI:
+    """Build the app. Tests inject `service` (with fake provider/fetcher) to stay offline;
+    `siftdog` passes the `policies` it already loaded to check the listen address."""
     settings = settings or get_settings()
     # Loaded here so an invalid POLICY_FILE stops the server before it serves anything.
-    policies = PolicySet.load(settings.api_keys, settings.policy_file)
+    if policies is None:
+        policies = PolicySet.load(settings.api_keys, settings.policy_file)
 
     mcp = build_mcp(lambda: app.state.service, settings, policies)
     mcp_http = mcp.streamable_http_app(transport_security=transport_security(settings))

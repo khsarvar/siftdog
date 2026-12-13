@@ -1,26 +1,31 @@
 """Audit log: one JSON line per API or MCP operation, recording who asked (the key's policy
 name, never the key), what they asked for, every URL the server fetched on their behalf,
-what came back, and whether the request was refused.
+what came back (each returned page's URL with a SHA-256 of the exact text handed back), and
+whether the request was refused.
 
-Enabled with AUDIT_LOG: a file path (appended; safe with logrotate, since the file is reopened
-for every record), "-" for stdout or "stderr", so a log shipper or OpenTelemetry collector can
-pick it up. `siftdog mcp` sends "-" to stderr, since stdout carries the MCP protocol there.
-AUDIT_LOG_QUERIES=false leaves search query text out of the records.
+On by default, to stdout. AUDIT_LOG chooses the destination: "-" (stdout), "stderr", or a file
+path (appended; safe with logrotate, since the file is reopened for every record), so a log
+shipper or OpenTelemetry collector can pick it up; "off" turns it off. `siftdog mcp` sends "-"
+to stderr, since stdout carries the MCP protocol there. AUDIT_LOG_QUERIES=false leaves search
+query text out of the records.
 
 The audit log is separate from the application log, which never contains queries or keys.
 A failed write is reported on the application log and does not fail the request.
 """
 
+import hashlib
 import json
 import logging
 import sys
 import threading
 import time
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from typing import Any
+
+from .config import AUDIT_OFF
 
 log = logging.getLogger(__name__)
 
@@ -62,9 +67,13 @@ class AuditLog:
 
     @classmethod
     def from_settings(cls, settings) -> "AuditLog | None":
-        if not settings.audit_log:
+        if settings.audit_log == AUDIT_OFF:
             return None
         return cls(settings.audit_log, settings.audit_log_queries)
+
+    @property
+    def destination(self) -> str:
+        return {"-": "stdout", "stderr": "stderr"}.get(self.path, self.path)
 
     def write(self, record: dict[str, Any]) -> None:
         line = json.dumps(record, ensure_ascii=False, default=str) + "\n"
@@ -134,5 +143,16 @@ async def audited(
             audit.write(record)
 
 
-def urls(items: Sequence[Any]) -> list[str]:
-    return [item.url for item in items]
+def returned(url: str, text: str, raw_text: str | None = None) -> dict[str, str]:
+    """One page handed back to the caller: its URL and the SHA-256 (hex, of the UTF-8 text) of
+    exactly the text returned for it, so the record can be checked against what the agent read
+    even after the page changes or serves different content to other visitors. `raw_text` is
+    search's raw_content, hashed separately when the caller asked for it."""
+    entry = {"url": url, "sha256": _sha256(text)}
+    if raw_text is not None:
+        entry["raw_sha256"] = _sha256(raw_text)
+    return entry
+
+
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()

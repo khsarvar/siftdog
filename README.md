@@ -22,7 +22,7 @@ Tavily code and the official SDKs work by changing the base URL.
 <!-- mcp-name: io.github.khsarvar/siftdog -->
 
 - **Per-key policy**: allowed and blocked domains (enforced on every result, fetch, redirect and crawled link), allowed endpoints, `include_answer` on or off, crawl size caps, per-minute and daily rate limits. [More](#per-key-policy)
-- **Audit log**: one JSON line per search, extract, crawl and map, from REST and MCP, with the key's name, every page fetched, and refusals. [More](#audit-log)
+- **Audit log**, on by default: one JSON line per search, extract, crawl and map, from REST and MCP, with the key's name, every page fetched, a SHA-256 of the text returned for each page, and refusals. [More](#audit-log)
 - **Hidden-content cleaning**: drops hidden elements and invisible Unicode from page text, and flags instruction-like phrases. [More](#hidden-content-cleaning)
 - **Any search provider**: SearXNG (no key), Brave, Exa, Parallel or Tavily, in a fallback chain. [More](#search-providers)
 - **Extraction** of clean markdown or text with [trafilatura](https://github.com/adbar/trafilatura); **ranking** with BM25 blended with the engine's order; `advanced` depth returns each page's most relevant chunks
@@ -38,26 +38,31 @@ Tavily code and the official SDKs work by changing the base URL.
 
 ```bash
 git clone https://github.com/khsarvar/siftdog && cd siftdog
-cp .env.example .env          # optional: API_KEYS, POLICY_FILE, AUDIT_LOG, SEARCH_PROVIDERS
-docker compose up
+KEY=$(openssl rand -hex 32) && echo "API_KEYS=$KEY" >> .env    # the key your agents send
+docker compose up -d
 ```
 
-Try a search:
+Try a search, then read its audit record:
 
 ```bash
-curl -s localhost:8000/search -H "Content-Type: application/json" \
+curl -s localhost:8000/search -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
   -d '{"query": "latest python release", "search_depth": "advanced"}'
+docker compose logs api       # one JSON line per request: key name, query, pages, outcome
 ```
 
-If you set `API_KEYS`, add `-H "Authorization: Bearer <key>"`. OpenAPI docs are served at
-http://localhost:8000/docs.
+The server refuses to start without `API_KEYS`, since it listens on the network. The key's
+rules are in [`docker/policy.toml`](docker/policy.toml) (60 requests a minute to start with):
+edit it and run `docker compose restart api`. [`.env.example`](.env.example) lists every other
+setting. OpenAPI docs are served at http://localhost:8000/docs.
 
 ### Docker image only
 
 ```bash
-docker run -p 8000:8000 ghcr.io/khsarvar/siftdog
+KEY=$(openssl rand -hex 32)
+docker run -p 8000:8000 -e API_KEYS=$KEY ghcr.io/khsarvar/siftdog
 ```
 
+Without `API_KEYS` the container exits with a message showing how to set it.
 `/extract`, `/crawl` and `/map` work on their own. For `/search`, either point it at a SearXNG
 instance with the JSON format enabled (`-e SEARXNG_URL=http://your-searxng:8080`) or use a
 search API key (`-e SEARCH_PROVIDERS=brave -e BRAVE_API_KEY=...`). Images are published for
@@ -70,7 +75,9 @@ pip install siftdog
 SEARXNG_URL=http://your-searxng:8080 siftdog --port 8000
 ```
 
-Configuration is read from environment variables or a `.env` file (see
+This listens on `127.0.0.1`, so keys are optional. To serve other machines
+(`--host 0.0.0.0`), set `API_KEYS`: without keys the server refuses to listen beyond
+localhost. Configuration is read from environment variables or a `.env` file (see
 [Configuration](#configuration)).
 
 ## Give each agent its own rules
@@ -89,14 +96,14 @@ endpoints = ["search", "extract"]
 requests_per_minute = 30
 ```
 
-```bash
-AUDIT_LOG=/var/log/siftdog/audit.jsonl
-```
+The audit log is on by default, one JSON line per request on stdout
+(`AUDIT_LOG=/var/log/siftdog/audit.jsonl` writes a file instead):
 
 ```json
 {"time": "2026-12-09T14:02:11.408Z", "event": "extract", "key": "docs-agent",
  "urls": ["https://docs.python.org/3/whatsnew/3.14.html", "https://internal.example.com/"],
- "results": ["https://docs.python.org/3/whatsnew/3.14.html"],
+ "results": [{"url": "https://docs.python.org/3/whatsnew/3.14.html",
+              "sha256": "107112e591f84d4e8757707dd4c11691527cbf969efef0e1f02b0e2f8fbed14e"}],
  "failed": [{"url": "https://internal.example.com/", "error": "blocked by this key's domain policy"}],
  "outcome": "ok", "status": 200, "duration_ms": 412}
 ```
@@ -114,7 +121,7 @@ Siftdog is also an [MCP](https://modelcontextprotocol.io) server with four read-
 
 ```bash
 claude mcp add --transport http siftdog http://localhost:8000/mcp \
-  --header "Authorization: Bearer <key>"      # omit the header if API_KEYS is empty
+  --header "Authorization: Bearer <key>"      # omit it for a local siftdog without API_KEYS
 ```
 
 Tool calls get the policy of the key that opened the connection, and appear in the audit log.
@@ -260,9 +267,19 @@ from minutes to about a day. To avoid it, add a search API key after SearXNG
 more engines in `docker/searxng/settings.yml`.
 
 ### Is it safe to expose Siftdog on a public server?
-Set `API_KEYS` (or a [`POLICY_FILE`](#per-key-policy)) so only your clients can call it. `/extract` and `/crawl` fetch caller-supplied
-URLs, so Siftdog refuses private, loopback and link-local addresses, checked on every redirect and
-at connect time against the exact address used, which also stops DNS rebinding.
+It won't run there without keys: beyond localhost, the server refuses to start unless
+`API_KEYS` (or keys in a [`POLICY_FILE`](#per-key-policy)) are set, so only your clients can
+call it. `/extract` and `/crawl` fetch caller-supplied URLs, so Siftdog refuses private,
+loopback and link-local addresses, checked on every redirect and at connect time against the
+exact address used, which also stops DNS rebinding.
+
+### Why does it say "refusing to listen ... without API keys"?
+Since 0.5, Siftdog fails closed: with no keys configured, anyone who could reach the port could
+use your server, so it only starts without keys on `127.0.0.1` (the default for `siftdog`) or
+over stdio (`siftdog mcp`). Docker always listens on the network, so set `API_KEYS` there:
+`openssl rand -hex 32` makes a key; clients send it as `Authorization: Bearer <key>`. If a proxy
+in front of Siftdog already authenticates every request, `ALLOW_NO_AUTH=true` lets it start
+without keys.
 
 ### Can I run it without Docker?
 Yes: `pip install siftdog`, then run `siftdog` with `SEARXNG_URL` pointing at any SearXNG
@@ -282,7 +299,8 @@ docker compose up searxng -d    # uncomment its `ports:` in docker-compose.yml f
 ## API
 
 All endpoints take JSON `POST` bodies and a `Authorization: Bearer <key>` header (a legacy
-`api_key` body field is also accepted). If `API_KEYS` is empty, auth is disabled.
+`api_key` body field is also accepted). With no keys configured, auth is off, which the server
+allows only on localhost (or with `ALLOW_NO_AUTH=true`).
 
 | Endpoint   | Purpose | Key parameters |
 |------------|---------|----------------|
@@ -315,7 +333,9 @@ BRAVE_API_KEY=...
 ```
 
 The server refuses to start if a listed backend has no key. Image search (`include_images`)
-uses SearXNG or Tavily; the other backends return no images. Keys and queries are never logged.
+uses SearXNG or Tavily; the other backends return no images. The server's own log never
+contains keys or queries; search queries go only to the [audit log](#audit-log), and
+`AUDIT_LOG_QUERIES=false` leaves them out of it too.
 
 ## Per-key policy
 
@@ -347,17 +367,20 @@ daily_requests = 2000
 - An invalid policy file stops the server at startup.
 
 With Docker, mount the file and set the variable, e.g. `-v ./policy.toml:/policy.toml:ro -e
-POLICY_FILE=/policy.toml`.
+POLICY_FILE=/policy.toml`. Docker Compose already mounts [`docker/policy.toml`](docker/policy.toml):
+edit it and run `docker compose restart api`.
 
 ## Audit log
 
-Set `AUDIT_LOG` to a file path (or `-` for stdout, `stderr`) to record every search, extract,
-crawl and map, from REST and MCP, as one JSON line:
+Every search, extract, crawl and map, from REST and MCP, is recorded as one JSON line. The log
+is on by default and writes to stdout; set `AUDIT_LOG` to a file path to write there instead
+(or `stderr`, or `off`):
 
 ```json
 {"time": "2026-12-09T14:02:11.408Z", "event": "extract", "key": "docs-agent",
  "urls": ["https://docs.python.org/3/whatsnew/3.14.html", "https://internal.example.com/"],
- "results": ["https://docs.python.org/3/whatsnew/3.14.html"],
+ "results": [{"url": "https://docs.python.org/3/whatsnew/3.14.html",
+              "sha256": "107112e591f84d4e8757707dd4c11691527cbf969efef0e1f02b0e2f8fbed14e"}],
  "failed": [{"url": "https://internal.example.com/", "error": "blocked by this key's domain policy"}],
  "fetches": [{"url": "https://docs.python.org/3/whatsnew/3.14.html", "outcome": "ok"}],
  "outcome": "ok", "status": 200, "duration_ms": 412}
@@ -365,17 +388,27 @@ crawl and map, from REST and MCP, as one JSON line:
 
 - `key` is the key's name from the [policy file](#per-key-policy) (`api-key-1`, ... for
   `API_KEYS`, `anonymous` with auth off), never the key itself.
+- `results` lists each page handed back, with `sha256`: the SHA-256 (hex, of the UTF-8 text)
+  of exactly the text returned for it. That is `raw_content` for `/extract` and `/crawl`, and
+  `content` for `/search`, plus `raw_sha256` for `raw_content` when the request asked for it.
+  Hash a saved response to match it to its record, or to show what an agent was given after
+  the page has changed. MCP tools show at most `max_chars` of each page; the hash covers the
+  full text. `/map` returns no page text, so its `results` are plain URLs.
 - `fetches` lists every page the server requested for the call, with `final_url` after
   redirects and `outcome` `ok`, `blocked` or `error`.
 - Search records include the query and the effective `include_domains` / `exclude_domains`;
   set `AUDIT_LOG_QUERIES=false` to leave query text out.
 - Refused requests are recorded too: `outcome: "refused"` with the status (`401`, `403`,
   `429`) and reason. Requests with a missing or invalid key are logged with `key: null`.
-- The file is reopened for each record, so logrotate works without restarting. A failed write
+- With the default, stdout carries only audit records (the server's own log and the access
+  log go to stderr), so a log shipper can read it as JSON lines, e.g. from `docker logs`.
+- A file is reopened for each record, so logrotate works without restarting. A failed write
   is reported in the server log and doesn't fail the request.
-- `siftdog mcp` (stdio) writes `-` to stderr, since stdout carries the MCP protocol.
+- `siftdog mcp` (stdio) writes stdout records to stderr instead, since stdout carries the MCP
+  protocol.
 
-The application log stays free of queries and keys; only the audit log has them.
+The server's own log never contains queries or keys. The audit log has queries (unless
+`AUDIT_LOG_QUERIES=false`) and key names, never the keys themselves.
 
 ## Hidden-content cleaning
 
@@ -394,7 +427,7 @@ removes it before page text reaches the caller, for search (`advanced` and raw c
   `<system>` tags, ...) are counted but never removed, since pages about prompt injection
   contain them legitimately.
 
-With the [audit log](#audit-log) on, records include a `sanitized` list per page, e.g.
+[Audit log](#audit-log) records include a `sanitized` list per page, e.g.
 `{"url": "...", "hidden_elements": 2, "suspicious_phrases": 1}`. Hidden text is normal on most
 sites (menus, dialogs); `suspicious_phrases` is the signal worth alerting on.
 
@@ -404,8 +437,8 @@ still treat fetched text as untrusted data, not instructions.
 
 ## Configuration
 
-Environment variables (see `.env.example`): `API_KEYS`, `POLICY_FILE`, `AUDIT_LOG`,
-`AUDIT_LOG_QUERIES`, `SEARCH_PROVIDERS`, `SEARXNG_URL`, `BRAVE_API_KEY`, `EXA_API_KEY`,
+Environment variables (see `.env.example`): `API_KEYS`, `ALLOW_NO_AUTH`, `POLICY_FILE`,
+`AUDIT_LOG`, `AUDIT_LOG_QUERIES`, `SEARCH_PROVIDERS`, `SEARXNG_URL`, `BRAVE_API_KEY`, `EXA_API_KEY`,
 `PARALLEL_API_KEY`, `TAVILY_API_KEY`, `SANITIZE_CONTENT`, `ANSWER_ENABLED`,
 `ANSWER_MODEL`, `ANSWER_EFFORT`, `FETCH_TIMEOUT`, `FETCH_CONCURRENCY`, `FETCH_MAX_BYTES`,
 `ALLOW_PRIVATE_NETWORKS`, `CRAWL_MAX_LIMIT`, `MCP_ALLOWED_HOSTS`.
@@ -414,7 +447,9 @@ Environment variables (see `.env.example`): `API_KEYS`, `POLICY_FILE`, `AUDIT_LO
 example `search.example.com,search.example.com:*`. Requests addressed to any other host get
 `421`, which protects a local server from DNS-rebinding attacks by web pages.
 
-**Security:** `/extract` and `/crawl` make the server fetch caller-supplied URLs. Requests to
+**Security:** without API keys, the server refuses to listen beyond localhost
+(`ALLOW_NO_AUTH=true` overrides this, for when a proxy in front authenticates every request).
+`/extract` and `/crawl` make the server fetch caller-supplied URLs. Requests to
 private, loopback and link-local addresses are blocked (including via redirects) unless
 `ALLOW_PRIVATE_NETWORKS=true`. The check runs at connect time against the exact address being
 connected to, so DNS rebinding can't get around it. Fetches of user URLs ignore
