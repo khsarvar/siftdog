@@ -2,12 +2,15 @@ import gc
 
 import httpcore
 import httpx
+import lxml.etree
+import lxml.html
 import pytest
 
 from siftdog import __version__
 from siftdog.config import Settings
-from siftdog.extract import extract
+from siftdog.extract import _images_and_links, extract
 from siftdog.fetch import Fetcher, FetchError, Page, PublicOnlyBackend, public_only_transport
+from siftdog.sanitize import strip_hidden_html
 
 
 def fetcher(handler) -> Fetcher:
@@ -72,6 +75,31 @@ def test_extract_keeps_no_parsed_page_alive():
     assert live_lxml_documents() <= before
     assert doc.links == ["http://other.example/x", "https://site.example/a"]
     assert all(type(v) is str for v in [*doc.links, *doc.images])
+
+
+def test_html_is_never_parsed_with_lxml_shared_parser(monkeypatch):
+    """lxml.html's default parser is one object shared by all threads, and a thread whose first
+    parse uses it adopts another thread's string dictionary: concurrent extractions then write
+    to one dictionary and crash the process. Our parsing must use parsers of its own."""
+    parsed = []
+
+    class Recorder(lxml.html.HtmlElementClassLookup):
+        def lookup(self, node_type, document, namespace, name):
+            parsed.append(name)
+            return super().lookup(node_type, document, namespace, name)
+
+    shared = lxml.html.HTMLParser()
+    shared.set_element_class_lookup(Recorder())
+    monkeypatch.setattr(lxml.html, "html_parser", shared)
+    lxml.html.fromstring("<p>x</p>")
+    assert parsed, "the recorder should see lxml.html's default parser in use"
+    parsed.clear()
+
+    html = '<html><body><p hidden>x</p><a href="/a">a</a><img src="/i.png"><p>t</p></body></html>'
+    assert strip_hidden_html(html)[1] == 1
+    images, links = _images_and_links("https://site.example/", html)
+    assert (images, links) == (["https://site.example/i.png"], ["https://site.example/a"])
+    assert parsed == []
 
 
 def test_extract_resolves_links_and_images():
