@@ -12,7 +12,7 @@ from .extract import Document, extract
 from .fetch import Fetcher, FetchError
 from .models import SearchRequest, SearchResult
 from .policy import UNRESTRICTED, Policy, RateLimiter
-from .providers import Hit, SearchProvider
+from .providers import Hit, ProviderError, SearchProvider
 from .rank import best_chunks, bm25_scores, combine_scores
 from .sanitize import clean_text
 
@@ -77,9 +77,13 @@ class SearchService:
         results = await self._build_results(req, hits, policy)
         images: list[str] = []
         if images_task:
+            # Images are best-effort: never fail the search over them. A provider's error is
+            # logged as its message only, which names the backend and never the query.
             try:
                 images = [u for u in await images_task if policy.allows_url(u)]
-            except Exception:  # images are best-effort; never fail the search over them
+            except ProviderError as e:
+                log.warning("image search failed: %s", e)
+            except Exception:
                 log.exception("image search failed")
         return results, images
 
