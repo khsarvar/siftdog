@@ -154,9 +154,10 @@ take the same command as JSON:
 ```
 
 API keys work as for the REST API: send `Authorization: Bearer <key>`, or append
-`?api_key=<key>` to the URL for clients that can't set headers (URLs can end up in logs, so
-prefer the header). The HTTP endpoint only answers requests addressed to `localhost` unless you
-list your hostname in `MCP_ALLOWED_HOSTS`. Over stdio, the `[default]` policy applies.
+`?api_key=<key>` to the URL for clients that can't set headers (Siftdog leaves query strings out
+of its own log, but a proxy in front may log full URLs, so prefer the header). The HTTP endpoint
+only answers requests addressed to `localhost` unless you list your hostname in
+`MCP_ALLOWED_HOSTS`. Over stdio, the `[default]` policy applies.
 
 ## Migrate from Tavily
 
