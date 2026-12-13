@@ -86,12 +86,20 @@ def _is_hidden(el: lxml.html.HtmlElement) -> bool:
     return bool(style and _HIDING_STYLE.search(style))
 
 
+def parse_html(html: str) -> lxml.html.HtmlElement:
+    """Parse with a new parser. lxml.html's default parser is one object shared by all threads,
+    and a thread whose first parse uses it adopts the string dictionary of the thread that used
+    it last. Extraction runs in worker threads, and two threads writing one dictionary corrupt
+    it and crash the process, as trafilatura found with its own shared parser (its issue #925)."""
+    return lxml.html.fromstring(html, parser=lxml.html.HTMLParser())
+
+
 def strip_hidden_html(html: str) -> tuple[str, int]:
     """The page without hidden elements, and how many of them held text (decorative icons and
     empty containers are removed too but not counted, so the count means hidden text).
     Unparseable HTML is returned unchanged."""
     try:
-        tree = lxml.html.fromstring(html)
+        tree = parse_html(html)
     except (ValueError, lxml.etree.ParserError):
         return html, 0
     hidden = [el for el in tree.iter() if isinstance(el, lxml.html.HtmlElement) and _is_hidden(el)]

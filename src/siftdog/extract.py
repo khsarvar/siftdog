@@ -3,12 +3,12 @@
 from dataclasses import dataclass, field
 from urllib.parse import urldefrag, urljoin
 
-import lxml.html
+import lxml.etree
 import trafilatura
 
 from .audit import note_sanitized
 from .fetch import Page
-from .sanitize import Report, count_suspicious, strip_hidden_html, strip_invisible
+from .sanitize import Report, count_suspicious, parse_html, strip_hidden_html, strip_invisible
 
 
 @dataclass
@@ -73,7 +73,7 @@ def _extract(page: Page, html: str, *, fmt: str, advanced: bool) -> Document:
 
 def _images_and_links(url: str, html: str) -> tuple[list[str], list[str]]:
     try:
-        tree = lxml.html.fromstring(html)
+        tree = parse_html(html)
     except (ValueError, lxml.etree.ParserError):
         return [], []
     base = url
