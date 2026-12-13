@@ -86,11 +86,32 @@ def configure_logging() -> None:
     logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
+class LeaveOutQueryStrings(logging.Filter):
+    """Cut the query string from the request paths uvicorn logs: HTTP access lines, and
+    WebSocket handshakes on its error log. MCP clients that can't set headers send their key as
+    `?api_key=`, and the server's own log must hold neither keys nor queries."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple):
+            record.args = tuple(without_query(arg) for arg in record.args)
+        return True
+
+
+def without_query(arg: object) -> object:
+    if isinstance(arg, str) and arg.startswith("/") and "?" in arg:
+        return arg.split("?", 1)[0] + "?[redacted]"
+    return arg
+
+
 def uvicorn_log_config() -> dict:
     """Uvicorn's logging, with its access log moved from stdout to stderr: stdout then carries
-    only audit records (AUDIT_LOG's default), so a log shipper can read it as JSON lines."""
+    only audit records (AUDIT_LOG's default), so a log shipper can read it as JSON lines. Logged
+    request paths lose their query strings (`LeaveOutQueryStrings`)."""
     config = copy.deepcopy(LOGGING_CONFIG)
     config["handlers"]["access"]["stream"] = "ext://sys.stderr"
+    config.setdefault("filters", {})["no_query"] = {"()": LeaveOutQueryStrings}
+    for name in ("uvicorn.access", "uvicorn.error"):
+        config["loggers"][name].setdefault("filters", []).append("no_query")
     return config
 
 

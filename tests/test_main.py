@@ -1,6 +1,7 @@
 """The `siftdog` command: logging, the listen-address check, and startup errors."""
 
 import logging
+import logging.config
 
 import httpx
 import pytest
@@ -139,3 +140,31 @@ def test_access_log_goes_to_stderr_so_stdout_is_only_audit_records(serve):
     assert call["log_config"]["handlers"]["default"]["stream"] == "ext://sys.stderr"
     assert LOGGING_CONFIG["handlers"]["access"]["stream"] == "ext://sys.stdout"  # not mutated
     assert uvicorn_log_config() == call["log_config"]
+
+
+@pytest.fixture
+def restore_uvicorn_loggers():
+    loggers = [logging.getLogger(name) for name in ("uvicorn", "uvicorn.error", "uvicorn.access")]
+    saved = [(lg, lg.handlers[:], lg.filters[:], lg.level, lg.propagate) for lg in loggers]
+    yield
+    for lg, handlers, filters, level, propagate in saved:
+        lg.handlers[:], lg.filters[:] = handlers, filters
+        lg.setLevel(level)
+        lg.propagate = propagate
+
+
+def test_logged_request_paths_leave_out_the_query(restore_uvicorn_loggers, capsys):
+    # MCP clients that can't set headers send ?api_key=<key>. uvicorn logs each request's full
+    # URL, and each WebSocket handshake's on its error log; these calls mirror its own. The
+    # config is applied here, as uvicorn applies it, so its stderr is this test's capture.
+    logging.config.dictConfig(uvicorn_log_config())
+    access, error = logging.getLogger("uvicorn.access"), logging.getLogger("uvicorn.error")
+    line = '%s - "%s %s HTTP/%s" %d'
+    access.info(line, "127.0.0.1:5000", "POST", "/mcp?api_key=secret-key", "1.1", 200)
+    access.info(line, "127.0.0.1:5000", "POST", "/search", "1.1", 200)
+    error.info('%s - "WebSocket %s" 403', "127.0.0.1:5000", "/mcp?api_key=secret-key")
+    err = capsys.readouterr().err
+    assert "secret-key" not in err
+    assert '"POST /mcp?[redacted] HTTP/1.1" 200' in err
+    assert '"POST /search HTTP/1.1" 200' in err
+    assert '"WebSocket /mcp?[redacted]" 403' in err
