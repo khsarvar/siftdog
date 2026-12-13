@@ -59,6 +59,15 @@ class FakeAnswerer:
         return f"answer to {query} from {len(results)} results"
 
 
+@pytest.fixture(autouse=True)
+def clean_environment(monkeypatch):
+    """Settings reads environment variables, and tests pass _env_file=None only to skip .env:
+    a shell that exports API_KEYS or AUDIT_LOG (say, from running the server) mustn't change
+    what the tests see."""
+    for name in Settings.model_fields:
+        monkeypatch.delenv(name.upper(), raising=False)
+
+
 @pytest.fixture
 def hits() -> list[Hit]:
     return [

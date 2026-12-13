@@ -21,8 +21,9 @@ by anyone.
 
 ```bash
 pip install -r bench/requirements.txt
+KEY=$(openssl rand -hex 32) && echo "API_KEYS=$KEY" >> .env   # or reuse the key in .env
 docker compose up -d                                  # Siftdog + SearXNG on localhost:8000
-TAVILY_API_KEY=tvly-... python bench/run.py --delay 6
+SIFTDOG_API_KEY=$KEY TAVILY_API_KEY=tvly-... python bench/run.py --delay 6
 python bench/report.py bench/results/<timestamp>      # writes REPORT.md in that directory
 ```
 

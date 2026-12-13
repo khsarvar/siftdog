@@ -66,7 +66,7 @@
         },
         {
           "name": "AUDIT_LOG",
-          "description": "Audit log destination: a file path, or - for stderr over stdio.",
+          "description": "Audit log, on by default: JSON lines to stderr over stdio. A file path writes there instead; off turns it off.",
           "isRequired": false
         }
       ]

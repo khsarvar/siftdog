@@ -3,7 +3,7 @@
 Each operation takes a request model and the caller's Policy, and returns the Tavily-shaped
 response model. Failures the caller should see are raised as OperationError(status, message);
 REST maps them to HTTPException and MCP to tool errors. Every operation, refused or not, is
-written to the audit log when one is configured.
+written to the audit log (on by default; AUDIT_LOG=off turns it off).
 """
 
 import asyncio
@@ -12,7 +12,7 @@ import re
 import time
 
 from .answer import AnswerError
-from .audit import audited, urls
+from .audit import audited, returned
 from .config import Settings
 from .crawl import normalize_start_url, traverse
 from .extract import extract
@@ -75,7 +75,10 @@ async def run_search(
 ) -> SearchResponse:
     async with audited(service.audit, "search", policy.name, query=req.query) as record:
         resp = await _search(service, req, policy, record)
-        record.update(results=urls(resp.results), answer=resp.answer is not None)
+        record.update(
+            results=[returned(r.url, r.content, r.raw_content) for r in resp.results],
+            answer=resp.answer is not None,
+        )
         return resp
 
 
@@ -122,7 +125,7 @@ async def run_extract(
     async with audited(service.audit, "extract", policy.name, urls=requested) as record:
         resp = await _extract(service, req, policy, requested)
         record.update(
-            results=urls(resp.results),
+            results=[returned(r.url, r.raw_content) for r in resp.results],
             failed=[{"url": f.url, "error": f.error} for f in resp.failed_results],
         )
         return resp
@@ -178,7 +181,9 @@ async def run_crawl(
 ) -> CrawlResponse:
     async with audited(service.audit, "crawl", policy.name, url=req.url) as record:
         resp = await _crawl(service, settings, req, policy)
-        record.update(limit=req.limit, results=urls(resp.results))
+        record.update(
+            limit=req.limit, results=[returned(r.url, r.raw_content) for r in resp.results]
+        )
         return resp
 
 

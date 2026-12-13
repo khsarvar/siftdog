@@ -7,11 +7,17 @@ services:
     build: .
     ports:
       - "8000:8000"
+    # Put API_KEYS in .env: the server refuses to listen on the network without keys.
+    #   echo "API_KEYS=$(openssl rand -hex 32)" >> .env
     env_file:
       - path: .env
         required: false
     environment:
       SEARXNG_URL: http://searxng:8080
+      # Rules for each key: edit docker/policy.toml, then `docker compose restart api`.
+      POLICY_FILE: /etc/siftdog/policy.toml
+    volumes:
+      - ./docker/policy.toml:/etc/siftdog/policy.toml:ro
     depends_on:
       - searxng
 

@@ -4,18 +4,26 @@ from typing import Annotated
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
+from . import __version__
+
+AUDIT_OFF = "off"
+
 
 class Settings(BaseSettings):
     """All runtime configuration, read from environment variables (or a .env file)."""
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
-    # Comma-separated list of accepted API keys. Empty = auth disabled (local dev only).
+    # Comma-separated list of accepted API keys. Empty = auth disabled, which `siftdog` only
+    # allows when it listens on localhost (see __main__.py) or with allow_no_auth.
     api_keys: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    # Serve without API keys on a non-local address, for when a proxy in front authenticates.
+    allow_no_auth: bool = False
     # TOML file of per-key policies (domains, endpoints, rate limits); see policy.py.
     policy_file: str = ""
-    # Audit log of every operation (JSON lines): a file path, "-" (stdout), "stderr", or off.
-    audit_log: str = ""
+    # Audit log of every operation (JSON lines): "-" (stdout, the default), "stderr", a file
+    # path, or "off".
+    audit_log: str = "-"
     audit_log_queries: bool = True  # false = leave search query text out of audit records
 
     # Search backends in fallback order: searxng (no key), brave, exa, parallel, tavily.
@@ -36,7 +44,7 @@ class Settings(BaseSettings):
     fetch_timeout: float = 15.0
     fetch_max_bytes: int = 5_000_000
     fetch_concurrency: int = 10
-    user_agent: str = "siftdog/0.3"
+    user_agent: str = f"siftdog/{__version__} (+https://siftdog.com/)"
     # Allow fetching private/loopback addresses. Keep off for any public deployment (SSRF).
     allow_private_networks: bool = False
 
@@ -61,6 +69,21 @@ class Settings(BaseSettings):
     @classmethod
     def _lower(cls, value: list[str]) -> list[str]:
         return [v.lower() for v in value]
+
+    @field_validator("audit_log", mode="before")
+    @classmethod
+    def _audit_destination(cls, value: str | None) -> str:
+        """Blank means the default (stdout), so an `AUDIT_LOG=` line left empty in an older
+        .env doesn't turn the log off; only an explicit "off" (or "false") does."""
+        value = (value or "").strip()
+        lowered = value.lower()
+        if lowered in ("", "-", "stdout"):
+            return "-"
+        if lowered == "stderr":
+            return "stderr"
+        if lowered in (AUDIT_OFF, "false"):
+            return AUDIT_OFF
+        return value
 
     def provider_keys(self) -> dict[str, str]:
         return {

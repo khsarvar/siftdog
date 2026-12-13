@@ -1,0 +1,53 @@
+# Security policy
+
+Siftdog sits between AI agents and the web. A flaw in it can let an agent reach what its key's
+policy forbids, let a caller reach your internal network, or let page text past the cleaning
+that should have removed it. Reports are welcome and handled with priority.
+
+## Reporting a vulnerability
+
+Please report privately rather than in a public issue: use
+[**Report a vulnerability**](https://github.com/khsarvar/siftdog/security/advisories/new) on
+GitHub (the repository's Security tab). Include:
+
+- the Siftdog version, and how you run it (pip, Docker, Docker Compose, MCP over stdio or HTTP);
+- the request, policy file or page that triggers the problem;
+- what happened, and what should have happened.
+
+You'll get an acknowledgement within 3 business days and an assessment within 10. Confirmed
+issues are fixed in a new release, followed by a GitHub security advisory that credits you
+unless you'd rather not be named. Please give us 90 days, or until a fix is released if that is
+sooner, before disclosing publicly.
+
+## Supported versions
+
+Security fixes go into the latest release. Upgrade to get them: `pip install -U siftdog`, or
+pull `ghcr.io/khsarvar/siftdog:latest`.
+
+## In scope
+
+- Getting around a key's policy: domains (including through redirects, crawled links and search
+  results), endpoints, `include_answer`, crawl size or rate limits, over REST or MCP.
+- Making the server fetch private, loopback, link-local or other internal addresses (SSRF),
+  including through redirects or DNS rebinding.
+- Calling the API or `/mcp` without a valid key when keys are configured, or the server
+  starting on a non-local address without keys (unless `ALLOW_NO_AUTH=true`).
+- `/mcp` answering requests addressed to a host outside `MCP_ALLOWED_HOSTS`.
+- API keys appearing in any log, or search queries in the server's own log.
+- Audit records that are missing, wrong, or that a caller can forge or split (for example by
+  injecting a line break into a field).
+- Hidden text that the [cleaning](README.md#hidden-content-cleaning) claims to remove reaching
+  the caller.
+
+## Out of scope
+
+- The documented limits of hidden-content cleaning: stylesheet-hidden text, text coloured like
+  its background, and content changed by JavaScript. Instruction-like phrases in visible text
+  are flagged, not removed, by design.
+- Prompt injection through visible page text in general: agents should treat fetched text as
+  untrusted data.
+- Deployments that turn protections off on purpose (`ALLOW_PRIVATE_NETWORKS=true`,
+  `ALLOW_NO_AUTH=true`, `SANITIZE_CONTENT=false`).
+- Denial of service by request volume.
+- Vulnerabilities in SearXNG, the search providers or other dependencies themselves: report
+  those upstream, and tell us if Siftdog's use of them makes the problem worse.

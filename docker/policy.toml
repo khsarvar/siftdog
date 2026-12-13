@@ -1,0 +1,25 @@
+# Policy used by `docker compose up`, mounted at /etc/siftdog/policy.toml as POLICY_FILE.
+# Edit it, then apply it with `docker compose restart api`. Every setting is described in
+# policy.example.toml at the root of the repository.
+#
+# There are no keys in this file: the server won't start until you give it your own, in .env
+# (API_KEYS=...) or as a [keys.<name>] section below.
+
+[default]
+# Rules for the keys in API_KEYS (named api-key-1, api-key-2, ... in the audit log), and the
+# starting point for every [keys.<name>] section below.
+requests_per_minute = 60
+daily_requests = 5000            # resets at 00:00 UTC
+max_crawl_pages = 50             # cap on how many pages one /crawl or /map may cover
+# allowed_domains = ["docs.python.org", "github.com"]   # only these sites (and subdomains)
+# blocked_domains = ["internal.example.com"]
+
+# Give each agent its own key and rules. Store the key's SHA-256 rather than the key, so this
+# file is safe to keep in version control:
+#   printf %s "$KEY" | sha256sum          (macOS: shasum -a 256)
+#
+# [keys.docs-agent]
+# key_sha256 = "<64 hex characters>"
+# allowed_domains = ["docs.python.org", "github.com"]
+# endpoints = ["search", "extract"]       # any of: search, extract, crawl, map
+# allow_answers = false                   # refuse include_answer

@@ -81,14 +81,18 @@ def _images_and_links(url: str, html: str) -> tuple[list[str], list[str]]:
     if base_tag is not None:
         base = urljoin(url, base_tag.get("href"))
 
+    # Plain strings: lxml's default "smart" strings keep their element, and so the whole parsed
+    # page, alive. urljoin caches its arguments (urlsplit's lru_cache), so the page would
+    # outlive this call and be freed on whichever thread evicts it, while the thread that
+    # parsed it may be inside libxml2, which isn't safe.
     images = _unique(
         urljoin(base, src)
-        for src in tree.xpath("//img/@src")
+        for src in tree.xpath("//img/@src", smart_strings=False)
         if src and not src.startswith("data:")
     )
     links = _unique(
         urldefrag(urljoin(base, href))[0]
-        for href in tree.xpath("//a/@href")
+        for href in tree.xpath("//a/@href", smart_strings=False)
         if href and not href.startswith(("mailto:", "javascript:", "tel:", "#"))
     )
     return images, [u for u in links if u.startswith(("http://", "https://"))]
