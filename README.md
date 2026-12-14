@@ -522,7 +522,8 @@ hostile multi-tenant deployments, also restrict egress at the network level.
 
 ## License
 
-Siftdog is released under the [MIT License](LICENSE). The "Siftdog" name is covered
+Siftdog is released under the [MIT License](LICENSE) and will stay MIT: [STEWARDSHIP.md](STEWARDSHIP.md)
+says what stays free and how to ask about support. The "Siftdog" name is covered
 separately by the [trademark policy](TRADEMARKS.md): use the code freely, but forks and hosted
 services need a different name. Tavily is a trademark of its owner; Siftdog is an independent
 project, not affiliated with or endorsed by Tavily.
