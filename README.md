@@ -1,7 +1,7 @@
 # Siftdog — self-hosted web search and fetch for AI agents
 
-[![CI](https://github.com/khsarvar/siftdog/actions/workflows/ci.yml/badge.svg)](https://github.com/khsarvar/siftdog/actions/workflows/ci.yml)
-[![Tavily client compatibility](https://github.com/khsarvar/siftdog/actions/workflows/compat.yml/badge.svg)](https://github.com/khsarvar/siftdog/actions/workflows/compat.yml)
+[![CI](https://github.com/siftdog/siftdog/actions/workflows/ci.yml/badge.svg)](https://github.com/siftdog/siftdog/actions/workflows/ci.yml)
+[![Tavily client compatibility](https://github.com/siftdog/siftdog/actions/workflows/compat.yml/badge.svg)](https://github.com/siftdog/siftdog/actions/workflows/compat.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![PyPI](https://img.shields.io/pypi/v/siftdog.svg)](https://pypi.org/project/siftdog/)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)
@@ -24,7 +24,7 @@ Already on Tavily? Point the official SDK at Siftdog's URL: the API is Tavily-co
 Search results come from SearXNG with no API key, or from your own Brave, Exa, Parallel or
 Tavily key, falling back from one to the next.
 
-<!-- mcp-name: io.github.khsarvar/siftdog -->
+<!-- mcp-name: io.github.siftdog/siftdog -->
 
 - **Per-key policy**: allowed and blocked domains (enforced on every result, fetch, redirect and crawled link), allowed endpoints, `include_answer` on or off, crawl size caps, per-minute and daily rate limits. [More](#per-key-policy)
 - **Audit log**, on by default: one JSON line per search, extract, crawl and map, from REST and MCP, with the key's name, every page fetched, a SHA-256 of the text returned for each page, and refusals. [More](#audit-log)
@@ -42,7 +42,7 @@ Tavily key, falling back from one to the next.
 ### Docker Compose (includes SearXNG)
 
 ```bash
-git clone https://github.com/khsarvar/siftdog && cd siftdog
+git clone https://github.com/siftdog/siftdog && cd siftdog
 KEY=$(openssl rand -hex 32) && echo "API_KEYS=$KEY" >> .env    # the key your agents send
 docker compose up -d
 ```
@@ -64,7 +64,7 @@ setting. OpenAPI docs are served at http://localhost:8000/docs.
 
 ```bash
 KEY=$(openssl rand -hex 32)
-docker run -p 8000:8000 -e API_KEYS=$KEY ghcr.io/khsarvar/siftdog
+docker run -p 8000:8000 -e API_KEYS=$KEY ghcr.io/siftdog/siftdog
 ```
 
 Without `API_KEYS` the container exits with a message showing how to set it.

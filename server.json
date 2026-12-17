@@ -1,10 +1,10 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "io.github.khsarvar/siftdog",
+  "name": "io.github.siftdog/siftdog",
   "title": "Siftdog",
   "description": "Self-hosted web search and fetch for AI agents, with per-agent rules and an audit log of every page.",
   "repository": {
-    "url": "https://github.com/khsarvar/siftdog",
+    "url": "https://github.com/siftdog/siftdog",
     "source": "github"
   },
   "websiteUrl": "https://siftdog.com/",

@@ -24,7 +24,7 @@ could use this server to search and fetch pages.
 Set API_KEYS to a long random key (comma-separate several), or give keys in POLICY_FILE:
   generate a key:  openssl rand -hex 32
   pip:             API_KEYS=<key> siftdog --host {host} --port {port}
-  docker run:      docker run -e API_KEYS=<key> -p 8000:8000 ghcr.io/khsarvar/siftdog
+  docker run:      docker run -e API_KEYS=<key> -p 8000:8000 ghcr.io/siftdog/siftdog
   docker compose:  add API_KEYS=<key> to the .env file next to docker-compose.yml
 Clients send it as "Authorization: Bearer <key>".
 
