@@ -89,27 +89,16 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      # `latest` follows the highest stable version, so a patch to an older line (v0.4.2 after
-      # v0.5.0) doesn't roll it back. Pre-releases (v0.6.0-rc1) never match the pattern.
-      - name: Check whether this tag is the highest stable version
-        id: latest
-        run: |
-          highest=$(git ls-remote --tags --refs origin | sed 's|.*refs/tags/||' \
-            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)
-          if [ "$GITHUB_REF_NAME" = "$highest" ]; then enable=true; else enable=false; fi
-          echo "Highest stable tag: ${highest:-none}; tag latest: $enable"
-          echo "enable=$enable" >> "$GITHUB_OUTPUT"
       - id: meta
         uses: docker/metadata-action@v6
         with:
           images: ghcr.io/${{ github.repository }}
-          # The default (latest=auto) tags every stable semver tag `latest`; the step above decides.
+          # The default (latest=auto) tags every stable semver tag `latest`; the last step does.
           flavor: |
             latest=false
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable=${{ steps.latest.outputs.enable }}
           labels: |
             org.opencontainers.image.title=Siftdog
             org.opencontainers.image.description=Self-hosted web search and fetch server for AI agents, with per-agent rules and an audit log of every page. Removes hidden page text. Tavily-compatible API and MCP over SearXNG, Brave, Exa, Parallel or Tavily.
@@ -123,6 +112,22 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      # `latest` follows the highest stable version, so a patch to an older line (v0.4.2 after
+      # v0.5.0) doesn't roll it back; pre-releases (v0.6.0-rc1) never match. Checked after the
+      # build, seconds before retagging: a newer release tagged meanwhile is seen, and one tagged
+      # later retags after this job (its own build comes first).
+      - name: Point latest at this version if it is the highest stable one
+        run: |
+          refs=$(git ls-remote --tags --refs origin)
+          highest=$(printf '%s\n' "$refs" | sed 's|.*refs/tags/||' \
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)
+          echo "Highest stable tag: ${highest:-none}"
+          if [ "$GITHUB_REF_NAME" != "$highest" ]; then
+            echo "Leaving latest alone: $GITHUB_REF_NAME is not the highest stable version."
+            exit 0
+          fi
+          image="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          docker buildx imagetools create --tag "$image:latest" "$image:${GITHUB_REF_NAME#v}"
 
   github-release:
     needs: [pypi, docker]
