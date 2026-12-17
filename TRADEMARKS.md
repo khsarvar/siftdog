@@ -28,6 +28,6 @@ isn't meant to restrict what you do with the code.
 
 ## Questions and permission
 
-Open an issue at <https://github.com/khsarvar/siftdog/issues> or contact
+Open an issue at <https://github.com/siftdog/siftdog/issues> or contact
 [@khsarvar](https://github.com/khsarvar). If you're unsure whether something is allowed, ask;
 reasonable requests are usually approved.

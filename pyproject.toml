@@ -46,8 +46,8 @@ compat = ["tavily-python", "langchain-tavily"]
 
 [project.urls]
 Homepage = "https://siftdog.com/"
-Source = "https://github.com/khsarvar/siftdog"
-Issues = "https://github.com/khsarvar/siftdog/issues"
+Source = "https://github.com/siftdog/siftdog"
+Issues = "https://github.com/siftdog/siftdog/issues"
 
 [project.scripts]
 siftdog = "siftdog.__main__:main"

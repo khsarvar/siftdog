@@ -7,7 +7,7 @@ that should have removed it. Reports are welcome and handled with priority.
 ## Reporting a vulnerability
 
 Please report privately rather than in a public issue: use
-[**Report a vulnerability**](https://github.com/khsarvar/siftdog/security/advisories/new) on
+[**Report a vulnerability**](https://github.com/siftdog/siftdog/security/advisories/new) on
 GitHub (the repository's Security tab). Include:
 
 - the Siftdog version, and how you run it (pip, Docker, Docker Compose, MCP over stdio or HTTP);
@@ -22,7 +22,8 @@ sooner, before disclosing publicly.
 ## Supported versions
 
 Security fixes go into the latest release. Upgrade to get them: `pip install -U siftdog`, or
-pull `ghcr.io/khsarvar/siftdog:latest`.
+pull `ghcr.io/siftdog/siftdog:latest`. Releases up to 0.5.3 were published as
+`ghcr.io/khsarvar/siftdog`, which no longer gets updates: switch to the new name.
 
 ## In scope
 
