@@ -424,7 +424,7 @@ The server refuses to start if a listed backend has no key. At startup it sends 
 fixed test query and logs whether search works; keyed backends aren't checked, since each check
 would use your quota. Image search (`include_images`)
 uses SearXNG or Tavily; the other backends return no images. The server's own log never
-contains keys or queries; search queries go only to the [audit log](#audit-log), and
+contains your keys or queries (a key Siftdog makes is printed once, on the start that made it); search queries go only to the [audit log](#audit-log), and
 `AUDIT_LOG_QUERIES=false` leaves them out of it too.
 
 ## Per-key policy
@@ -501,7 +501,9 @@ is on by default and writes to stdout; set `AUDIT_LOG` to a file path to write t
 - `siftdog mcp` (stdio) writes stdout records to stderr instead, since stdout carries the MCP
   protocol.
 
-The server's own log never contains queries or keys. The audit log has queries (unless
+The server's own log never contains queries or your keys; a key Siftdog makes for you
+(`KEY_FILE`) is printed once, on the start that made it, so check where that output goes, or
+replace it with `siftdog key --rotate`. The audit log has queries (unless
 `AUDIT_LOG_QUERIES=false`) and key names, never the keys themselves.
 
 ## Hidden-content cleaning

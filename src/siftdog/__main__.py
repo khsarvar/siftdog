@@ -13,7 +13,7 @@ from . import __version__
 from .app import create_app, service_context
 from .audit import AuditLog
 from .config import Settings, get_settings
-from .keyfile import KeyFileError, create_key, masked, read_key, replace_key
+from .keyfile import KeyFileError, create_key, fingerprint, read_key, replace_key
 from .mcp_server import build_mcp
 from .policy import PolicyError, PolicySet
 from .search_check import without_userinfo
@@ -98,7 +98,8 @@ def configure_logging() -> None:
 class LeaveOutQueryStrings(logging.Filter):
     """Cut the query string from the request paths uvicorn logs: HTTP access lines, and
     WebSocket handshakes on its error log. MCP clients that can't set headers send their key as
-    `?api_key=`, and the server's own log must hold neither keys nor queries."""
+    `?api_key=`, and the server's own log must hold neither keys nor queries (the one key it
+    shows is one Siftdog made, once: see keyfile.py)."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         if isinstance(record.args, tuple):
@@ -168,7 +169,7 @@ def describe_keys(host: str, settings: Settings, policies: PolicySet) -> str:
     parts = []
     for source, n in counts.items():
         if source == "KEY_FILE":
-            parts.append(f"1 from KEY_FILE ({masked(read_key(settings.key_file) or '')})")
+            parts.append(f"1 from KEY_FILE ({fingerprint(read_key(settings.key_file) or '')})")
         elif source == "POLICY_FILE":
             parts.append(f"{n} from POLICY_FILE {settings.policy_file}")
         else:

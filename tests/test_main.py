@@ -11,6 +11,7 @@ from uvicorn.config import LOGGING_CONFIG
 from siftdog import __main__ as cli
 from siftdog.__main__ import configure_logging, stdio_settings, uvicorn_log_config
 from siftdog.config import Settings
+from siftdog.keyfile import fingerprint
 from siftdog.policy import PolicySet
 
 
@@ -163,11 +164,9 @@ def test_later_starts_reuse_the_key_and_show_only_its_start(serve, capsys, tmp_p
     serve(["--host", "0.0.0.0"], key_file=str(key_file))
     assert key_file.read_text().strip() == key
     err = capsys.readouterr().err
-    assert key not in err
-    assert (
-        f"API keys: 1 from KEY_FILE ({key[:7]}…)\n  Show the key from KEY_FILE with `siftdog key`"
-        in err
-    )
+    assert key[3:7] not in err  # nothing of the key's secret part, not even its start
+    assert f"API keys: 1 from KEY_FILE ({fingerprint(key)})\n" in err
+    assert "  Show the key from KEY_FILE with `siftdog key`" in err
     assert "Try a search" not in err
 
 
@@ -196,6 +195,20 @@ def test_a_key_file_that_cant_be_written_is_a_clean_error(serve, capsys, tmp_pat
     err = capsys.readouterr().err
     assert err.startswith("siftdog: cannot create KEY_FILE") and "Traceback" not in err
     assert serve.calls == []
+
+
+def test_a_full_disk_on_first_start_is_a_clean_error(serve, capsys, tmp_path, monkeypatch):
+    def no_space(fd):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr("siftdog.keyfile.os.fsync", no_space)
+    key_file = tmp_path / "api-key"
+    with pytest.raises(SystemExit) as exit_:
+        serve(["--host", "0.0.0.0"], key_file=str(key_file))
+    assert exit_.value.code == 2
+    err = capsys.readouterr().err
+    assert err.startswith(f"siftdog: cannot create KEY_FILE {key_file}: No space left on device")
+    assert not key_file.exists() and serve.calls == []  # the next start can try again
 
 
 def test_an_empty_key_file_is_a_clean_error(serve, capsys, tmp_path):
