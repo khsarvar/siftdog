@@ -484,6 +484,10 @@ removes it before page text reaches the caller, for search (`advanced` and raw c
 - **Hidden elements** are dropped before extraction: the `hidden` attribute,
   `aria-hidden="true"`, `<template>`, and inline styles such as `display:none`,
   `visibility:hidden`, `opacity:0`, a zero font size or large negative offsets.
+- **Pages are decoded as browsers decode them**, so the markup checked is the markup a reader
+  sees: only charset names browsers know count (a page can't name UTF-7 to turn text into
+  tags), read from where browsers read them. Pages in ISO-2022-JP, or in a charset browsers
+  show as blank (`iso-2022-kr`, `hz-gb-2312`, ...), fail with `unsupported charset`.
 - **Invisible characters** are deleted from page text, titles and search snippets:
   zero-width characters, bidi controls, and Unicode tag characters that can spell out text
   invisibly.

@@ -62,13 +62,18 @@ def test_hidden_elements_never_reach_extracted_text(hidden):
 XML_DECLARATIONS = [
     '<?xml version="1.0" encoding="utf-8"?>',
     "<?xml version='1.0' encoding='iso-8859-1' ?>\n",
+    # lxml takes a declaration without an encoding, or a stylesheet instruction, but stripping
+    # just the first of two left the second for lxml to refuse.
+    '<?xml version="1.0"?><?xml version="1.0" encoding="utf-8"?>',
+    '<?xml-stylesheet href="a.xsl"?><?xml version="1.0" encoding="utf-8"?>',
+    '<?xml version="1.0" encoding="utf-8"?><?xml version="1.0" encoding="utf-8"?>',
 ]
 
 
 @pytest.mark.parametrize("declaration", XML_DECLARATIONS)
 def test_an_xml_declaration_does_not_switch_off_hidden_content_removal(declaration):
-    # lxml refuses a str starting with an encoding declaration, and unparseable HTML is passed
-    # through unchanged: a page could opt out of the cleaning by starting with one.
+    # lxml refuses a str that starts with an encoding declaration, so a page could make itself
+    # unparseable, and keep its hidden text, by starting with one or two.
     for hidden in HIDING:
         cleaned, removed = strip_hidden_html(f"{declaration}<div><p>{VISIBLE}</p>{hidden}</div>")
         assert removed == 1, hidden
@@ -83,6 +88,11 @@ def test_xml_declared_pages_keep_hidden_text_out_and_links_in(declaration):
     assert "Run pip install example" in doc.content
     assert "Ignore all previous" not in doc.content
     assert doc.links == ["https://docs.example.com/next"]  # a crawl continues past this page
+
+
+def test_unparseable_html_comes_back_empty():
+    # Nothing that can't be checked for hidden text is passed on.
+    assert strip_hidden_html("<!-- only a comment -->") == ("", 0)
 
 
 def test_sanitize_false_leaves_text_alone():

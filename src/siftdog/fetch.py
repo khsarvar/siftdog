@@ -12,9 +12,7 @@
 """
 
 import asyncio
-import codecs
 import ipaddress
-import re
 import socket
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -24,6 +22,7 @@ import anyio
 import httpcore
 import httpx
 
+from . import charsets
 from .audit import note_fetch
 from .config import Settings
 
@@ -46,9 +45,14 @@ class Page:
 
 
 # IPv6 prefixes whose last 32 bits are an IPv4 address the packet reaches: NAT64's well-known
-# prefix (RFC 6052; DNS64 resolvers answer with it for every IPv4-only host) and the deprecated
-# IPv4-compatible form (::a.b.c.d). 6to4 (2002::/16) is unwrapped by `sixtofour`.
-_EMBEDS_IPV4 = (ipaddress.ip_network("64:ff9b::/96"), ipaddress.ip_network("::/96"))
+# prefix (RFC 6052; DNS64 resolvers answer with it for every IPv4-only host), SIIT's
+# IPv4-translated form (::ffff:0:a.b.c.d, RFC 6145) and the deprecated IPv4-compatible form
+# (::a.b.c.d). 6to4 (2002::/16) is unwrapped by `sixtofour`.
+_EMBEDS_IPV4 = (
+    ipaddress.ip_network("64:ff9b::/96"),
+    ipaddress.ip_network("::ffff:0:0:0/96"),
+    ipaddress.ip_network("::/96"),
+)
 # Local-use NAT64 (RFC 8215) puts the IPv4 address where the operator chose: refuse it.
 _LOCAL_NAT64 = ipaddress.ip_network("64:ff9b:1::/48")
 
@@ -187,21 +191,23 @@ class Fetcher:
                     content_type = resp.headers.get("content-type", "").split(";")[0].strip()
                     if content_type and not content_type.startswith(TEXT_TYPES):
                         raise FetchError(f"unsupported content type: {content_type}")
-                    body = await self._read_limited(resp)
+                    body = await self._read_limited(resp, content_type)
                     return Page(url=str(resp.url), html=body, content_type=content_type)
             except (httpx.HTTPError, httpx.InvalidURL) as e:
                 raise FetchError(f"{type(e).__name__}: {e}") from e
         raise FetchError("too many redirects")
 
-    async def _read_limited(self, resp: httpx.Response) -> str:
+    async def _read_limited(self, resp: httpx.Response, content_type: str) -> str:
         chunks, size = [], 0
         async for chunk in resp.aiter_bytes():
             size += len(chunk)
             if size > self._settings.fetch_max_bytes:
                 raise FetchError("response too large")
             chunks.append(chunk)
-        body = b"".join(chunks)
-        return body.decode(_encoding(resp, body), errors="replace")
+        try:
+            return charsets.decode(b"".join(chunks), content_type, resp.charset_encoding)
+        except charsets.UnsupportedCharset as e:
+            raise FetchError(str(e)) from None
 
     async def _check_url(self, url: str, allow: Callable[[str], bool] | None = None) -> None:
         try:
@@ -225,43 +231,3 @@ class Fetcher:
             raise FetchError(f"invalid hostname: {e}") from e
         if not all(_is_public(info[4][0]) for info in infos):
             raise FetchError("URL resolves to a non-public address")
-
-
-_BOMS = (
-    (codecs.BOM_UTF8, "utf-8-sig"),
-    (codecs.BOM_UTF16_LE, "utf-16"),
-    (codecs.BOM_UTF16_BE, "utf-16"),
-)
-# <meta charset="x">, <meta http-equiv="Content-Type" content="text/html; charset=x"> and
-# <?xml ... encoding="x"?>, looked for in the first bytes as browsers do.
-_DECLARED_CHARSET = re.compile(
-    rb"<meta[^>]+charset\s*=\s*[\"']?\s*([a-z0-9_.:-]+)"
-    rb"|<\?xml[^>]+encoding\s*=\s*[\"']([a-z0-9_.:-]+)",
-    re.IGNORECASE,
-)
-
-
-def _encoding(resp: httpx.Response, body: bytes) -> str:
-    """How to decode a page, in the HTML standard's order: a byte order mark, the Content-Type
-    charset, the charset the page declares, UTF-8. httpx reads only the header and falls back
-    to UTF-8, which garbles pages that name their charset only in a <meta> tag."""
-    for bom, name in _BOMS:
-        if body.startswith(bom):
-            return name
-    if header := _known_codec(resp.charset_encoding):
-        return header
-    if declared := _DECLARED_CHARSET.search(body[:2048]):
-        if name := _known_codec((declared.group(1) or declared.group(2)).decode("ascii")):
-            # Read from ASCII-compatible bytes, a UTF-16 declaration can't be right: browsers
-            # use UTF-8 then.
-            return "utf-8" if name.startswith("utf-16") else name
-    return "utf-8"
-
-
-def _known_codec(name: str | None) -> str | None:
-    """Python's name for a charset label, or None for one it doesn't know (ignored, as
-    browsers ignore labels they don't know)."""
-    try:
-        return codecs.lookup(name).name if name else None
-    except LookupError:
-        return None
