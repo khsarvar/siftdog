@@ -72,7 +72,9 @@ and link-local addresses, on every redirect too, and the audit log records the r
 Rules are in the `POLICY` block of `compose.yml`: `[default]` for every agent (60 requests a
 minute to start with), and a `[keys.<name>]` section for an agent with its own. Edit them and
 run `docker compose up -d` to apply them. `docker compose exec api siftdog keys list` shows the
-agents with a key, and `siftdog keys revoke <agent>` stops one within a second, with no restart.
+agents with a key; `siftdog keys rotate <agent>` gives one a new key while the old one keeps
+working for 24 hours, and `siftdog keys revoke <agent>` stops one. Key changes apply within a
+second, with no restart.
 Search API keys and other settings go in a `.env` file next to `compose.yml`;
 [`.env.example`](.env.example) lists every setting. OpenAPI docs are served at
 http://localhost:8000/docs.
@@ -176,10 +178,14 @@ take the same command as JSON:
 ```
 
 API keys work as for the REST API: send `Authorization: Bearer <key>`, or append
-`?api_key=<key>` to the URL for clients that can't set headers (Siftdog leaves query strings out
-of its own log, but a proxy in front may log full URLs, so prefer the header). The HTTP endpoint
+`?api_key=<key>` to the URL for clients that can't set headers. Prefer the header: Siftdog
+leaves query strings out of its own log, but a proxy in front may log full URLs, and the MCP
+specification forbids tokens in the URL, so the server logs a warning the first time each
+agent's key arrives that way. The HTTP endpoint
 only answers requests addressed to `localhost` unless you list your hostname in
-`MCP_ALLOWED_HOSTS`. Over stdio, the `[default]` policy applies.
+`MCP_ALLOWED_HOSTS` (others get `421`), and refuses requests a web page on another site makes
+through a browser (a foreign `Origin` header gets `403`). Over stdio, the `[default]` policy
+applies.
 
 ## Migrate from Tavily
 
@@ -373,12 +379,16 @@ Docker never refuses to start. Keys you make yourself still work in `API_KEYS`. 
 front of Siftdog already authenticates every request, `ALLOW_NO_AUTH=true` lets it start without
 keys.
 
-### How do I replace or revoke a key?
-`siftdog keys revoke <agent>` (Docker Compose: `docker compose exec api siftdog keys revoke
-<agent>`), then `siftdog keys create <agent>` for a new one; a running server applies both
-within a second. A key is shown only by the command that made it, since Siftdog keeps only its
-hash: if you lose it, revoke it and make another. `siftdog keys list` shows each agent's key ID
-and when it was made.
+### How do I replace, expire or revoke a key?
+`siftdog keys rotate <agent>` (Docker Compose: `docker compose exec api siftdog keys rotate
+<agent>`) prints a new key for the agent; its old one keeps working for 24 hours
+(`--grace 2h` for less), so you can update the agent first. The audit log's `key_id` shows
+which key it is using. For a key that leaked, `--now` stops the old one at once, and
+`siftdog keys revoke <agent>` stops all of an agent's keys. `--expires 90d` (or a date) on
+`create` or `rotate` makes a key stop working at that time. A running server applies all of
+these within a second. A key is shown only by the command that made it, since Siftdog keeps only
+its hash: if you lose it, rotate. `siftdog keys list` shows each agent's keys, when they were
+made and when they expire.
 
 ### Can I run it without Docker?
 Yes: `pip install siftdog`, then run `siftdog` with `SEARXNG_URL` pointing at any SearXNG
@@ -463,13 +473,15 @@ daily_requests = 2000
   calls get the same rules for the key that opened the connection; `siftdog mcp` over stdio
   uses `[default]`.
 - **Keys**: `siftdog keys create <name>` makes a key for agent `<name>`, which gets the
-  `[keys.<name>]` rules, or `[default]`. To keep keys in the policy instead (GitOps, several
-  replicas), a section can hold `key_sha256 = "<hex sha256 of the key>"`:
-  `siftdog keys create <name> --print-toml` prints such a section with a new key. Keys in
-  `API_KEYS` get `[default]` and are named `api-key-1`, `api-key-2`, ...
+  `[keys.<name>]` rules, or `[default]`; `rotate`, `revoke`, `list` and `--expires` manage
+  them (see [the FAQ](#how-do-i-replace-expire-or-revoke-a-key)). To keep keys in the policy
+  instead (GitOps, several replicas), a section can hold
+  `key_sha256 = "<hex sha256 of the key>"`: `siftdog keys create <name> --print-toml` prints
+  such a section with a new key. Keys in `API_KEYS` get `[default]` and are named `api-key-1`,
+  `api-key-2`, ...
 - Errors name the agent (`docs-agent`), never the key. Rate limits are counted per agent, in
   memory per server process, and reset on restart.
-- Keys made or revoked with `siftdog keys` apply within a second; policy edits apply on restart.
+- Key changes made with `siftdog keys` apply within a second; policy edits apply on restart.
   An invalid policy file stops the server at startup.
 
 With Docker, mount the file and set the variable, e.g. `-v ./policy.toml:/policy.toml:ro -e
@@ -497,6 +509,8 @@ is on by default and writes to stdout; set `AUDIT_LOG` to a file path to write t
 - `key` is the agent's name: `claude-code` for the key `siftdog keys create claude-code` made,
   the section's name for a key in the [policy](#per-key-policy), `api-key-1`, ... for
   `API_KEYS`, `anonymous` when no key is needed. Never the key itself.
+- `key_id` is the public ID of the key that called, for keys made with `siftdog keys`: during a
+  rotation it shows whether an agent still uses its old key.
 - `results` lists each page handed back, with `sha256`: the SHA-256 (hex, of the UTF-8 text)
   of exactly the text returned for it. That is `raw_content` for `/extract` and `/crawl`, and
   `content` for `/search`, plus `raw_sha256` for `raw_content` when the request asked for it.
@@ -508,7 +522,12 @@ is on by default and writes to stdout; set `AUDIT_LOG` to a file path to write t
 - Search records include the query and the effective `include_domains` / `exclude_domains`;
   set `AUDIT_LOG_QUERIES=false` to leave query text out.
 - Refused requests are recorded too: `outcome: "refused"` with the status (`401`, `403`,
-  `429`) and reason. Requests with a missing or invalid key are logged with `key: null`.
+  `429`) and reason. Requests with a missing or invalid key are logged with `key: null`; with
+  an expired key, `key` and `key_id` name it.
+- Keys themselves are recorded, never their secrets: a `keys.loaded` line when the server starts
+  (`required`, and `keys`: each key's name, `source`, and `key_id` and `expires` where they
+  apply), and a `keys.changed` line when keys are made, rotated or revoked while it runs
+  (`added`, `removed`, and `changed` for a new expiry).
 - With the default, stdout carries only audit records (the server's own log and the access
   log go to stderr), so a log shipper can read it as JSON lines, e.g. from `docker logs`.
 - A file is reopened for each record, so logrotate works without restarting. A failed write

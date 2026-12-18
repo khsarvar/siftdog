@@ -44,6 +44,12 @@ class OperationError(Exception):
         self.headers = headers
 
 
+def key_id(policy: Policy) -> dict[str, str]:
+    """The audit field naming which of an agent's keys called (KEY_STORE keys only), so a
+    rotation can be followed: the old key's ID stops appearing once the agent has the new one."""
+    return {"key_id": policy.key_id} if policy.key_id else {}
+
+
 def admit(service: SearchService, policy: Policy, endpoint: str) -> None:
     """Endpoint permission, then rate limits (a refused request doesn't count)."""
     if endpoint not in policy.endpoints:
@@ -73,7 +79,9 @@ def scope_search(req: SearchRequest, policy: Policy) -> SearchRequest:
 async def run_search(
     service: SearchService, req: SearchRequest, policy: Policy = UNRESTRICTED
 ) -> SearchResponse:
-    async with audited(service.audit, "search", policy.name, query=req.query) as record:
+    async with audited(
+        service.audit, "search", policy.name, **key_id(policy), query=req.query
+    ) as record:
         resp = await _search(service, req, policy, record)
         record.update(
             results=[returned(r.url, r.content, r.raw_content) for r in resp.results],
@@ -122,7 +130,9 @@ async def run_extract(
     service: SearchService, req: ExtractRequest, policy: Policy = UNRESTRICTED
 ) -> ExtractResponse:
     requested = [req.urls] if isinstance(req.urls, str) else req.urls
-    async with audited(service.audit, "extract", policy.name, urls=requested) as record:
+    async with audited(
+        service.audit, "extract", policy.name, **key_id(policy), urls=requested
+    ) as record:
         resp = await _extract(service, req, policy, requested)
         record.update(
             results=[returned(r.url, r.raw_content) for r in resp.results],
@@ -183,7 +193,9 @@ def scope_traversal(
 async def run_crawl(
     service: SearchService, settings: Settings, req: CrawlRequest, policy: Policy = UNRESTRICTED
 ) -> CrawlResponse:
-    async with audited(service.audit, "crawl", policy.name, url=req.url) as record:
+    async with audited(
+        service.audit, "crawl", policy.name, **key_id(policy), url=req.url
+    ) as record:
         resp = await _crawl(service, settings, req, policy)
         record.update(
             limit=req.limit, results=[returned(r.url, r.raw_content) for r in resp.results]
@@ -223,7 +235,7 @@ async def _crawl(
 async def run_map(
     service: SearchService, settings: Settings, req: MapRequest, policy: Policy = UNRESTRICTED
 ) -> MapResponse:
-    async with audited(service.audit, "map", policy.name, url=req.url) as record:
+    async with audited(service.audit, "map", policy.name, **key_id(policy), url=req.url) as record:
         resp = await _map(service, settings, req, policy)
         record.update(limit=req.limit, results=resp.results)
         return resp

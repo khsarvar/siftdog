@@ -156,8 +156,8 @@ def test_startup_names_the_agents_and_never_shows_a_key(serve, capsys, tmp_path)
     serve(["--host", "0.0.0.0"], key_store=path, api_keys=["k1"])
     err = capsys.readouterr().err
     assert (
-        f"API keys: 1 from API_KEYS, 1 in KEY_STORE {path} (claude-code); keys made or revoked "
-        "apply without a restart\n"
+        f"API keys: 1 from API_KEYS, 1 in KEY_STORE {path} (claude-code); `siftdog keys` "
+        "changes apply without a restart\n"
     ) in err
     assert key[8:] not in err
 
@@ -221,7 +221,7 @@ def test_keys_create_refuses_a_second_key_for_an_agent(serve, capsys, tmp_path):
     keys(serve, ["create", "claude-code"], key_store=path)
     with pytest.raises(SystemExit):
         keys(serve, ["create", "claude-code"], key_store=path)
-    assert "Revoke it first" in capsys.readouterr().err
+    assert "siftdog keys rotate claude-code" in capsys.readouterr().err
 
 
 def test_keys_create_refuses_a_name_whose_section_has_its_own_key(serve, capsys, tmp_path):
@@ -244,13 +244,59 @@ def test_keys_list_and_revoke(serve, capsys, tmp_path):
     keys(serve, ["list"], key_store=path, api_keys=["k1"])
     out, err = capsys.readouterr()
     lines = out.splitlines()
-    assert lines[0].split() == ["AGENT", "KEY", "ID", "MADE", "(UTC)", "RULES"]
-    assert lines[1].split()[:2] == ["claude-code", a.id] and lines[1].endswith("[default]")
+    assert lines[0].split() == ["AGENT", "KEY", "ID", "MADE", "(UTC)", "EXPIRES", "(UTC)", "RULES"]
+    assert lines[1].split()[:2] == ["claude-code", a.id]
+    assert lines[1].split()[-2:] == ["never", "[default]"]
     assert lines[2].split()[:2] == ["ci-bot", b.id]
     assert "Also accepted, from outside KEY_STORE: 1 from API_KEYS." in err
     keys(serve, ["revoke", "claude-code"], key_store=path)
     assert f"revoked claude-code ({a.id})" in capsys.readouterr().err
     assert [k.name for k in read_store(path)] == ["ci-bot"]
+
+
+def test_keys_create_with_an_expiry(serve, capsys, tmp_path):
+    path = str(tmp_path / "keys.json")
+    keys(serve, ["create", "ci-bot", "--expires", "2099-01-01"], key_store=path)
+    (stored,) = read_store(path)
+    assert stored.expires == "2099-01-01T00:00:00Z"
+    assert "for ci-bot, until 2099-01-01 00:00:00 UTC" in capsys.readouterr().err
+    keys(serve, ["list"], key_store=path)
+    assert "2099-01-01 00:00:00" in capsys.readouterr().out
+
+
+def test_keys_rotate_prints_the_new_key_and_when_the_old_one_stops(serve, capsys, tmp_path):
+    path = str(tmp_path / "keys.json")
+    _, old = create(path, "claude-code")
+    keys(serve, ["rotate", "claude-code", "--grace", "2h"], key_store=path)
+    out, err = capsys.readouterr()
+    updated, new = read_store(path)
+    assert out.strip().startswith(f"siftdog_{new.id}_") and new.expires is None
+    assert updated.id == old.id and updated.expires
+    assert f"The old key ({old.id}) is accepted until {updated.expires[:10]}" in err
+    keys(serve, ["rotate", "claude-code", "--now"], key_store=path)
+    assert "refused from now on" in capsys.readouterr().err
+    (only,) = read_store(path)  # every older key stopped, the one in its grace period too
+    assert only.id not in (old.id, new.id)
+
+
+@pytest.mark.parametrize(
+    ("argv", "error"),
+    [
+        (["create", "a", "--expires", "soon"], "isn't a time to expire"),
+        (["create", "a", "--print-toml", "--expires", "90d"], "a key in the policy can't expire"),
+        (["rotate", "a", "--grace", "forever"], "isn't a length of time"),
+        (["rotate", "nobody"], "has no key for nobody to rotate"),
+    ],
+)
+def test_keys_expiry_errors_are_clean(serve, capsys, tmp_path, argv, error):
+    with pytest.raises(SystemExit) as exit_:
+        keys(serve, argv, key_store=str(tmp_path / "keys.json"))
+    assert exit_.value.code == 2 and error in capsys.readouterr().err
+
+
+def test_keys_rotate_takes_grace_or_now_not_both(serve, tmp_path):
+    with pytest.raises(SystemExit):
+        keys(serve, ["rotate", "a", "--now", "--grace", "1h"], key_store=str(tmp_path / "k"))
 
 
 def test_the_old_key_command_is_gone(serve):

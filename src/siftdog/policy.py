@@ -42,7 +42,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
-from .keys import KeyStoreError, StoredKey, looks_made_up, read_store
+from .keys import KeyStoreError, StoredKey, iso, looks_made_up, read_store
 
 if TYPE_CHECKING:
     from .config import Settings
@@ -84,6 +84,7 @@ class Policy:
     requests_per_minute: int | None = None
     daily_requests: int | None = None
     max_crawl_pages: int | None = None
+    key_id: str | None = None  # the public ID of the KEY_STORE key that called, for the audit log
 
     def allows_host(self, host: str) -> bool:
         if not host or domain_in(host, self.blocked_domains):
@@ -99,6 +100,23 @@ class Policy:
 
 
 UNRESTRICTED = Policy()
+
+UNAUTHORIZED = "Unauthorized: missing or invalid API key"
+# A locked server (KEY_STORE set, no key made yet) says how to get one.
+NO_KEYS_YET = (
+    "Unauthorized: this server has no API keys yet. Its operator makes one for each agent "
+    "with `siftdog keys create <agent-name>`; send it as 'Authorization: Bearer <key>'"
+)
+
+
+@dataclass(frozen=True)
+class Refusal:
+    """Why a request's key was refused. `key` and `key_id` name the agent and key when the key
+    was one of ours but has expired."""
+
+    error: str
+    key: str | None = None
+    key_id: str | None = None
 
 
 def _parse(name: str, raw: dict[str, Any], base: Policy) -> Policy:
@@ -137,6 +155,17 @@ class _KeyEntry:
     digest: bytes  # sha256 of the key; keys are compared by digest in constant time
     policy: Policy
     source: str  # where the key came from: API_KEYS, POLICY_FILE, POLICY or KEY_STORE
+    key_id: str | None = None  # KEY_STORE keys only
+    expires: datetime | None = None
+
+    def describe(self) -> dict[str, Any]:
+        """The key as the audit log's key events list it: never the key or its hash."""
+        record: dict[str, Any] = {"key": self.policy.name, "source": self.source}
+        if self.key_id:
+            record["key_id"] = self.key_id
+        if self.expires:
+            record["expires"] = iso(self.expires)
+        return record
 
 
 def _digest(key: str) -> bytes:
@@ -165,6 +194,10 @@ class PolicySet:
     key_store: str = ""
     reload_every: float = 1.0  # seconds between checks of KEY_STORE for changes
     clock: Callable[[], float] = time.monotonic
+    now: Callable[[], datetime] = lambda: datetime.now(UTC)  # for key expiry
+    # Called with the keys added, removed and changed (a new expiry) when KEY_STORE changes;
+    # the app writes it to the audit log.
+    on_keys_changed: Callable[[dict[str, list[dict[str, Any]]]], None] | None = None
     _stored: list[_KeyEntry] = field(default_factory=list, repr=False)
     _seen: tuple[int, int, int] | None = field(default=None, repr=False)
     _checked: float = field(default=float("-inf"), repr=False)
@@ -179,8 +212,12 @@ class PolicySet:
 
     @property
     def stored_names(self) -> list[str]:
-        """The agents with a key in KEY_STORE, in the order their keys were made."""
-        return [entry.policy.name for entry in self._stored]
+        """The agents with a key in KEY_STORE, in the order their first key was made."""
+        return list(dict.fromkeys(entry.policy.name for entry in self._stored))
+
+    def describe_keys(self) -> list[dict[str, Any]]:
+        """Every key, as the audit log lists them: name, source, ID and expiry, never the key."""
+        return [entry.describe() for entry in (*self.entries, *self._stored)]
 
     def key_counts(self) -> dict[str, int]:
         """How many keys came from each source, in the order they were loaded."""
@@ -189,20 +226,37 @@ class PolicySet:
             counts[entry.source] = counts.get(entry.source, 0) + 1
         return counts
 
-    def resolve(self, key: str | None) -> Policy | None:
-        """The caller's policy, or None if a key is required and this one isn't valid."""
+    def check(self, key: str | None) -> Policy | Refusal:
+        """The caller's policy, or why its key was refused."""
         self.refresh()
         if not self.require_key:
             return replace(self.default, name="anonymous")
+        if not self.has_keys:
+            return Refusal(NO_KEYS_YET)
         if not key or looks_made_up(key):
-            return None
+            return Refusal(UNAUTHORIZED)
         digest = _digest(key)
         match = None
         # Check every entry so timing doesn't reveal which matched.
         for entry in (*self.entries, *self._stored):
             if hmac.compare_digest(entry.digest, digest):
-                match = entry.policy
-        return match
+                match = entry
+        if match is None:
+            return Refusal(UNAUTHORIZED)
+        if match.expires is not None and match.expires <= self.now():
+            name = match.policy.name
+            return Refusal(
+                f"Unauthorized: this API key for {name} expired at {iso(match.expires)}. Its "
+                f"operator can make a new one with `siftdog keys rotate {name}`",
+                key=name,
+                key_id=match.key_id,
+            )
+        return match.policy
+
+    def resolve(self, key: str | None) -> Policy | None:
+        """The caller's policy, or None if a key is required and this one isn't valid."""
+        policy = self.check(key)
+        return policy if isinstance(policy, Policy) else None
 
     def refresh(self) -> None:
         """Pick up keys made or revoked in KEY_STORE since the last look, checking at most once
@@ -226,16 +280,27 @@ class PolicySet:
         except KeyStoreError as e:
             log.error("%s; still using the keys read before", e)
             return
+        before = {entry.key_id: entry.describe() for entry in self._stored}
         self._use_stored(stored)
+        after = {entry.key_id: entry.describe() for entry in self._stored}
         names = ", ".join(self.stored_names) or "none"
         log.info("API keys: KEY_STORE changed; agents with a key there now: %s", names)
+        changes = {
+            "added": [after[i] for i in after if i not in before],
+            "removed": [before[i] for i in before if i not in after],
+            "changed": [after[i] for i in after if i in before and after[i] != before[i]],
+        }
+        if self.on_keys_changed is not None and any(changes.values()):
+            self.on_keys_changed(changes)
 
     def _use_stored(self, stored: list[StoredKey]) -> None:
         self._stored = [
             _KeyEntry(
                 bytes.fromhex(k.sha256),
-                self.rules.get(k.name) or replace(self.default, name=k.name),
+                replace(self.rules.get(k.name) or replace(self.default, name=k.name), key_id=k.id),
                 "KEY_STORE",
+                key_id=k.id,
+                expires=k.expiry(),
             )
             for k in stored
         ]

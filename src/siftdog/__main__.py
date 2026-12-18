@@ -3,6 +3,7 @@ import copy
 import ipaddress
 import logging
 import sys
+from datetime import datetime, timedelta
 from typing import NoReturn
 
 import anyio
@@ -182,7 +183,7 @@ def describe_keys(host: str, settings: Settings, policies: PolicySet) -> str:
             parts.append(f"{n} from {source}")
     line = ", ".join(parts)
     if settings.key_store:
-        line += "; keys made or revoked apply without a restart"
+        line += "; `siftdog keys` changes apply without a restart"
     return line
 
 
@@ -234,14 +235,22 @@ def startup_message(host: str, port: int, settings: Settings, policies: PolicySe
     return "\n".join([*lines, ""])
 
 
+EXPIRES_HELP = (
+    "when the key stops working: after a length of time (30m, 12h, 90d) or at a date or time "
+    "(2027-03-01, 2027-03-01T12:00:00Z, UTC); by default, never"
+)
+
+
 def run_keys(argv: list[str]) -> None:
-    """`siftdog keys create|list|revoke`: the keys in KEY_STORE, one per agent."""
+    """`siftdog keys create|rotate|list|revoke`: the keys in KEY_STORE, one per agent."""
     parser = argparse.ArgumentParser(
         prog="siftdog keys",
-        description="Make, list and revoke API keys in KEY_STORE, one per agent. A running "
-        "server applies changes within a second, without a restart.",
+        description="Make, rotate, list and revoke API keys in KEY_STORE, one per agent. A "
+        "running server applies changes within a second, without a restart.",
     )
-    actions = parser.add_subparsers(dest="action", required=True, metavar="{create,list,revoke}")
+    actions = parser.add_subparsers(
+        dest="action", required=True, metavar="{create,rotate,list,revoke}"
+    )
     create = actions.add_parser(
         "create",
         help="make a key for an agent and print it; it's shown only this once",
@@ -260,7 +269,29 @@ def run_keys(argv: list[str]) -> None:
         help="save nothing: print the key and a [keys.<name>] section with its SHA-256, to keep "
         "the key in the policy instead",
     )
-    actions.add_parser("list", help="the agents with a key, and when it was made")
+    create.add_argument("--expires", metavar="WHEN", help=EXPIRES_HELP)
+    rotate = actions.add_parser(
+        "rotate",
+        help="give an agent a new key; its old one keeps working for a while (24h by default)",
+        description="Give an agent a new key and print it, like `create`. The agent's old key "
+        "keeps working for the --grace period, so the agent can be switched to the new one "
+        "first; `siftdog keys list` and the audit log's key_id show which key it uses.",
+    )
+    rotate.add_argument("name", help="the agent")
+    when_old = rotate.add_mutually_exclusive_group()
+    when_old.add_argument(
+        "--grace",
+        metavar="TIME",
+        default="24h",
+        help="how long the old key keeps working: 30m, 12h, 7d, ... (default 24h)",
+    )
+    when_old.add_argument(
+        "--now",
+        action="store_true",
+        help="stop accepting the agent's older keys at once, for a key that leaked",
+    )
+    rotate.add_argument("--expires", metavar="WHEN", help=f"for the new key: {EXPIRES_HELP}")
+    actions.add_parser("list", help="the agents with a key, when it was made and expires")
     revoke = actions.add_parser("revoke", help="stop accepting an agent's key")
     revoke.add_argument("agent", help="the agent's name, or the key's ID from `keys list`")
     args = parser.parse_args(argv)
@@ -268,9 +299,14 @@ def run_keys(argv: list[str]) -> None:
     try:
         policies = PolicySet.from_settings(settings)
         if args.action == "create" and args.print_toml:
+            if args.expires:
+                raise KeyStoreError("--expires needs KEY_STORE: a key in the policy can't expire")
             print_toml_key(args.name, policies)
         elif args.action == "create":
-            create_key(args.name, settings, policies)
+            create_key(args.name, args.expires, settings, policies)
+        elif args.action == "rotate":
+            grace = None if args.now else keystore.parse_duration(args.grace)
+            rotate_key(args.name, grace, args.expires, settings, policies)
         elif args.action == "list":
             list_keys(settings, policies)
         else:
@@ -302,14 +338,56 @@ def check_new_name(name: str, policies: PolicySet) -> None:
         )
 
 
-def create_key(name: str, settings: Settings, policies: PolicySet) -> None:
+def expiry(expires: str | None, made: datetime) -> datetime | None:
+    return keystore.parse_expiry(expires, made) if expires else None
+
+
+def until_note(stored: keystore.StoredKey) -> str:
+    return f", until {when(stored.expires)} UTC" if stored.expires else ""
+
+
+def when(timestamp: str) -> str:
+    return timestamp.replace("T", " ").removesuffix("Z")
+
+
+def create_key(name: str, expires: str | None, settings: Settings, policies: PolicySet) -> None:
     check_new_name(name, policies)
-    key, stored = keystore.create(store_path(settings), name)
+    made = keystore.now()
+    key, stored = keystore.create(store_path(settings), name, expiry(expires, made), made=made)
     print(key)  # alone on stdout, so `KEY=$(siftdog keys create <agent-name>)` works
     print(
-        f"siftdog: made key {stored.id} for {name}, with the rules in "
+        f"siftdog: made key {stored.id} for {name}{until_note(stored)}, with the rules in "
         f"{rules_for(name, policies)}. Only its SHA-256 is kept, so this is the one time it's "
         "shown. A running server accepts it within a second.",
+        file=sys.stderr,
+    )
+
+
+def rotate_key(
+    name: str,
+    grace: timedelta | None,
+    expires: str | None,
+    settings: Settings,
+    policies: PolicySet,
+) -> None:
+    made = keystore.now()
+    key, stored, old = keystore.rotate(
+        store_path(settings), name, grace, expiry(expires, made), made=made
+    )
+    print(key)
+    previous = ", ".join(k.id for k in old)
+    keys = f"old key ({previous}) is" if len(old) == 1 else f"old keys ({previous}) are"
+    if grace is None:
+        then = f"The {keys} refused from now on (within a second)."
+    else:
+        until = ", ".join(sorted({f"{when(k.expires or '')} UTC" for k in old}))
+        then = (
+            f"The {keys} accepted until {until}: give the agent the new one before then. "
+            "`siftdog keys revoke <key-id>` stops one early."
+        )
+    print(
+        f"siftdog: made key {stored.id} for {name}{until_note(stored)}. Only its SHA-256 is "
+        f"kept, so this is the one time it's shown. {then}",
         file=sys.stderr,
     )
 
@@ -328,12 +406,17 @@ def print_toml_key(name: str, policies: PolicySet) -> None:
 def list_keys(settings: Settings, policies: PolicySet) -> None:
     path = store_path(settings)
     stored = keystore.read_store(path)
+    now = keystore.now()
     if stored:
         width = max(len("AGENT"), *(len(k.name) for k in stored))
-        print(f"{'AGENT':<{width}}  {'KEY ID':<8}  {'MADE (UTC)':<19}  RULES")
+        columns = ["KEY ID".ljust(8), "MADE (UTC)".ljust(19), "EXPIRES (UTC)".ljust(27), "RULES"]
+        print("  ".join(["AGENT".ljust(width), *columns]))
         for k in stored:
-            made = k.created.replace("T", " ").removesuffix("Z")
-            print(f"{k.name:<{width}}  {k.id:<8}  {made:<19}  {rules_for(k.name, policies)}")
+            expires = when(k.expires) if k.expires else "never"
+            if k.expired(now):
+                expires += " (expired)"
+            row = [k.name.ljust(width), k.id.ljust(8), when(k.created).ljust(19)]
+            print("  ".join([*row, expires.ljust(27), rules_for(k.name, policies)]))
     else:
         print(f"No keys in KEY_STORE {path} yet. Make one: {MAKE_KEY}", file=sys.stderr)
     others = [

@@ -3,21 +3,23 @@ endpoint over REST and MCP."""
 
 import hashlib
 import os
-from datetime import date
+import time
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import httpx
 import pytest
-from conftest import FakeAnswerer, FakeProvider, mock_transport
+from conftest import FakeAnswerer, FakeProvider, mock_transport, records
 from fastapi.testclient import TestClient
 from mcp.client import Client
 
 from siftdog.app import create_app
+from siftdog.audit import AuditLog
 from siftdog.config import Settings
 from siftdog.fetch import BLOCKED, Fetcher
-from siftdog.keys import create, revoke
+from siftdog.keys import create, revoke, rotate
 from siftdog.mcp_server import build_mcp
-from siftdog.policy import ENDPOINTS, Policy, PolicyError, PolicySet, RateLimiter
+from siftdog.policy import ENDPOINTS, Policy, PolicyError, PolicySet, RateLimiter, Refusal
 from siftdog.search import SearchService
 
 POLICY = """
@@ -462,3 +464,131 @@ def test_a_locked_server_says_how_to_get_a_key_and_takes_one_without_a_restart(t
         assert "siftdog keys create <agent-name>" in refused.json()["detail"]["error"]
     assert made.status_code == 200
     assert wrong.json() == {"detail": {"error": "Unauthorized: missing or invalid API key"}}
+
+
+# Expiry, rotation and key events
+
+T0 = datetime(2026, 12, 18, 10, 0, tzinfo=UTC)
+
+
+def at(policies: PolicySet, when: datetime) -> PolicySet:
+    policies.now = lambda: when
+    return policies
+
+
+def test_an_expired_key_is_refused_by_name(tmp_path):
+    path = store(tmp_path)
+    key, stored = create(path, "ci-bot", T0 + timedelta(days=90), made=T0)
+    policies = PolicySet.load([], key_store=path)
+    assert at(policies, T0 + timedelta(days=89)).resolve(key).name == "ci-bot"
+    refusal = at(policies, T0 + timedelta(days=90)).check(key)
+    assert refusal == Refusal(refusal.error, key="ci-bot", key_id=stored.id)
+    assert "expired at 2027-03-18T10:00:00Z" in refusal.error
+    assert "siftdog keys rotate ci-bot" in refusal.error
+
+
+def test_during_a_rotation_both_keys_work_until_the_old_one_expires(tmp_path):
+    path = store(tmp_path)
+    old_key, old = create(path, "claude-code", made=T0)
+    policies = live(PolicySet.load([], key_store=path))
+    new_key, new, _ = rotate(path, "claude-code", timedelta(hours=24), made=T0)
+    at(policies, T0 + timedelta(hours=23))
+    assert policies.resolve(old_key).key_id == old.id
+    assert policies.resolve(new_key).key_id == new.id
+    assert policies.stored_names == ["claude-code"]
+    at(policies, T0 + timedelta(hours=24))
+    assert policies.check(old_key).key_id == old.id  # refused, as expired
+    assert policies.resolve(new_key).name == "claude-code"
+
+
+def test_only_key_store_keys_have_an_id(tmp_path):
+    path = store(tmp_path)
+    key, stored = create(path, "claude-code")
+    policies = PolicySet.load(["k1"], key_store=path)
+    assert policies.resolve(key).key_id == stored.id and policies.resolve("k1").key_id is None
+
+
+def test_key_store_changes_are_reported(tmp_path):
+    path = store(tmp_path)
+    _, a = create(path, "claude-code", made=T0)
+    policies = live(PolicySet.load([], key_store=path))
+    changes = []
+    policies.on_keys_changed = changes.append
+    _, b, _ = rotate(path, "claude-code", timedelta(hours=24), made=T0)
+    policies.refresh()
+    revoke(path, a.id)
+    policies.refresh()
+    policies.refresh()  # nothing changed: nothing reported
+    entry = {"key": "claude-code", "source": "KEY_STORE"}
+    assert changes == [
+        {
+            "added": [entry | {"key_id": b.id}],
+            "removed": [],
+            "changed": [entry | {"key_id": a.id, "expires": "2026-12-19T10:00:00Z"}],
+        },
+        {
+            "added": [],
+            "removed": [entry | {"key_id": a.id, "expires": "2026-12-19T10:00:00Z"}],
+            "changed": [],
+        },
+    ]
+
+
+def test_the_audit_log_records_keys_their_changes_and_which_key_called(tmp_path, hits):
+    path = store(tmp_path)
+    old_key, old = create(path, "claude-code", made=T0)
+    expiring_key, expiring = create(path, "ci-bot", T0 + timedelta(hours=1), made=T0)
+    settings = Settings(
+        key_store=path, api_keys=["k1"], allow_private_networks=True, _env_file=None
+    )
+    fetcher = Fetcher(httpx.AsyncClient(transport=mock_transport()), settings)
+    audit = AuditLog(str(tmp_path / "audit.jsonl"))
+    service = SearchService(FakeProvider(hits), fetcher, FakeAnswerer(), audit)
+    policies = live(PolicySet.from_settings(settings))
+    with TestClient(create_app(settings, service, policies)) as api:
+        api.post("/search", json={"query": "q"}, headers=auth(old_key))
+        api.post("/search", json={"query": "q"}, headers=auth("k1"))
+        _, new, _ = rotate(path, "claude-code", timedelta(hours=24))
+        at(policies, T0 + timedelta(hours=2))  # ci-bot's key expired an hour ago
+        api.post("/search", json={"query": "q"}, headers=auth(expiring_key))
+    loaded, by_old, by_api_key, changed, expired = records(tmp_path / "audit.jsonl", True)
+    assert loaded["event"] == "keys.loaded" and loaded["required"] is True
+    assert loaded["keys"] == [
+        {"key": "api-key-1", "source": "API_KEYS"},
+        {"key": "claude-code", "source": "KEY_STORE", "key_id": old.id},
+        {
+            "key": "ci-bot",
+            "source": "KEY_STORE",
+            "key_id": expiring.id,
+            "expires": "2026-12-18T11:00:00Z",
+        },
+    ]
+    assert by_old["key"] == "claude-code" and by_old["key_id"] == old.id
+    assert by_api_key["key"] == "api-key-1" and "key_id" not in by_api_key
+    assert changed["event"] == "keys.changed" and changed["source"] == "KEY_STORE"
+    assert [k["key_id"] for k in changed["added"]] == [new.id]
+    assert [k["key_id"] for k in changed["changed"]] == [old.id]
+    assert expired["key"] == "ci-bot" and expired["key_id"] == expiring.id
+    assert expired["outcome"] == "refused" and expired["status"] == 401
+    text = (tmp_path / "audit.jsonl").read_text()
+    for secret in (old_key, expiring_key, "k1", old.sha256):
+        assert secret not in text
+
+
+def test_key_changes_are_recorded_without_waiting_for_a_request(tmp_path, hits, monkeypatch):
+    monkeypatch.setattr("siftdog.app.KEY_STORE_CHECK_EVERY", 0.02)
+    path = store(tmp_path)
+    settings = Settings(key_store=path, allow_private_networks=True, _env_file=None)
+    fetcher = Fetcher(httpx.AsyncClient(transport=mock_transport()), settings)
+    audit = AuditLog(str(tmp_path / "audit.jsonl"))
+    service = SearchService(FakeProvider(hits), fetcher, FakeAnswerer(), audit)
+    policies = live(PolicySet.from_settings(settings))
+    with TestClient(create_app(settings, service, policies)):
+        _, made = create(path, "claude-code")
+        for _ in range(100):
+            if len(records(tmp_path / "audit.jsonl", True)) == 2:
+                break
+            time.sleep(0.01)
+    loaded, changed = records(tmp_path / "audit.jsonl", True)
+    assert loaded["keys"] == [] and loaded["required"] is True
+    assert changed["added"] == [{"key": "claude-code", "source": "KEY_STORE", "key_id": made.id}]

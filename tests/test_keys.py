@@ -3,11 +3,21 @@
 import hashlib
 import json
 import os
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from siftdog import keys
-from siftdog.keys import KEY_PATTERN, KeyStoreError, check_name, create, read_store, revoke
+from siftdog.keys import (
+    KEY_PATTERN,
+    KeyStoreError,
+    check_name,
+    create,
+    parse_expiry,
+    read_store,
+    revoke,
+    rotate,
+)
 
 
 def test_keys_have_a_prefix_a_public_id_and_a_checksum():
@@ -112,3 +122,84 @@ def test_agent_names_must_work_as_policy_sections(name, error):
 def test_agent_names_that_work():
     for name in ("claude-code", "ci_bot", "a", "agent-2"):
         check_name(name)
+
+
+# Expiry and rotation
+
+T0 = datetime(2026, 12, 18, 10, 0, tzinfo=UTC)
+
+
+def test_expiry_is_a_length_of_time_or_a_date():
+    assert parse_expiry("90d", T0) == T0 + timedelta(days=90)
+    assert parse_expiry("12h", T0) == T0 + timedelta(hours=12)
+    assert parse_expiry("2027-03-01", T0) == datetime(2027, 3, 1, tzinfo=UTC)
+    assert parse_expiry("2027-03-01T12:00:00Z", T0) == datetime(2027, 3, 1, 12, tzinfo=UTC)
+    for text, error in [
+        ("2026-12-01", "already passed"),
+        ("soon", "isn't a time to expire"),
+        ("0d", "isn't a length of time"),
+    ]:
+        with pytest.raises(KeyStoreError, match=error):
+            parse_expiry(text, T0)
+
+
+def test_a_key_can_expire(tmp_path):
+    path = str(tmp_path / "keys.json")
+    _, stored = create(path, "ci-bot", T0 + timedelta(days=90), made=T0)
+    assert stored.expires == "2027-03-18T10:00:00Z"
+    assert not stored.expired(T0) and stored.expired(T0 + timedelta(days=90))
+    assert read_store(path) == [stored]
+
+
+def test_an_agent_whose_key_expired_can_get_a_new_one(tmp_path):
+    path = str(tmp_path / "keys.json")
+    create(path, "ci-bot", T0 + timedelta(hours=1), made=T0)
+    with pytest.raises(KeyStoreError, match="siftdog keys rotate ci-bot"):
+        create(path, "ci-bot", made=T0)
+    create(path, "ci-bot", made=T0 + timedelta(hours=2))
+    assert len(read_store(path)) == 2  # the expired one is kept a while, refused as expired
+
+
+def test_rotate_leaves_the_old_key_working_for_the_grace_period(tmp_path):
+    path = str(tmp_path / "keys.json")
+    _, old = create(path, "claude-code", made=T0)
+    _, new, (updated,) = rotate(path, "claude-code", timedelta(hours=24), made=T0)
+    assert updated.id == old.id and updated.expires == "2026-12-19T10:00:00Z"
+    assert new.expires is None and new.id != old.id
+    assert read_store(path) == [updated, new]
+
+
+def test_rotate_never_extends_an_old_key(tmp_path):
+    path = str(tmp_path / "keys.json")
+    _, old = create(path, "ci-bot", T0 + timedelta(hours=1), made=T0)
+    _, _, (updated,) = rotate(path, "ci-bot", timedelta(hours=24), made=T0)
+    assert updated == old
+
+
+def test_rotate_now_removes_the_old_key(tmp_path):
+    path = str(tmp_path / "keys.json")
+    _, old = create(path, "claude-code", made=T0)
+    _, new, gone = rotate(path, "claude-code", None, made=T0)
+    assert gone == [old] and read_store(path) == [new]
+
+
+def test_rotate_needs_a_key_to_replace(tmp_path):
+    with pytest.raises(KeyStoreError, match="siftdog keys create nobody"):
+        rotate(str(tmp_path / "keys.json"), "nobody")
+
+
+def test_keys_expired_over_a_week_ago_are_dropped(tmp_path):
+    path = str(tmp_path / "keys.json")
+    _, old = create(path, "a", T0 + timedelta(hours=1), made=T0)
+    create(path, "b", made=T0 + timedelta(days=7))
+    assert [k.name for k in read_store(path)] == ["a", "b"]  # expired, but kept a week
+    create(path, "c", made=T0 + timedelta(days=8))
+    assert [k.name for k in read_store(path)] == ["b", "c"]
+
+
+def test_a_store_with_a_bad_expiry_is_an_error(tmp_path):
+    path = tmp_path / "keys.json"
+    item = {"name": "a", "id": "x", "sha256": "ab" * 32, "created": "", "expires": "soon"}
+    path.write_text(json.dumps({"version": 1, "keys": [item]}))
+    with pytest.raises(KeyStoreError, match="key 1 is malformed"):
+        read_store(str(path))

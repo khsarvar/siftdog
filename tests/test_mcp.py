@@ -1,3 +1,5 @@
+import logging
+
 import httpx
 import pytest
 from conftest import PAGES, FakeProvider, mock_transport
@@ -155,6 +157,32 @@ def test_http_endpoint_host_allowlist(hits):
         assert client.post("/mcp", json=INITIALIZE, headers=headers).status_code == 421
     with http_client(hits, mcp_allowed_hosts=["search.example.com"]) as client:
         assert client.post("/mcp", json=INITIALIZE, headers=headers).status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("origin", "status"),
+    [
+        ("http://evil.example", 403),  # a web page on another site, through the user's browser
+        ("http://localhost:8000", 200),
+        (None, 200),  # MCP clients that aren't browsers send no Origin
+    ],
+)
+def test_http_endpoint_refuses_requests_from_other_origins(hits, origin, status):
+    """The MCP spec (since 2025-11-25): an invalid Origin MUST get 403. The SDK does this; this
+    test keeps an upgrade or a settings change from turning it off."""
+    headers = MCP_HEADERS | {"Authorization": "Bearer k1"} | ({"Origin": origin} if origin else {})
+    with http_client(hits, api_keys=["k1"]) as client:
+        assert client.post("/mcp", json=INITIALIZE, headers=headers).status_code == status
+
+
+def test_a_key_in_the_url_is_warned_about_once_per_agent(hits, caplog):
+    with http_client(hits, api_keys=["k1", "k2"]) as client, caplog.at_level(logging.WARNING):
+        for key in ("k1", "k1", "k2"):
+            client.post(f"/mcp?api_key={key}", json=INITIALIZE, headers=MCP_HEADERS)
+        client.post("/mcp", json=INITIALIZE, headers=MCP_HEADERS | {"Authorization": "Bearer k1"})
+    warnings = [r.getMessage() for r in caplog.records if "in the URL" in r.getMessage()]
+    assert [w.split()[0] for w in warnings] == ["api-key-1", "api-key-2"]
+    assert "Authorization: Bearer" in warnings[0] and "k1" not in warnings[0].split()[1:]
 
 
 def test_rest_endpoints_unaffected(hits):

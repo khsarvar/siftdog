@@ -1,10 +1,8 @@
 """Removing hidden page content and invisible characters before text reaches the agent."""
 
-import json
-
 import httpx
 import pytest
-from conftest import FakeProvider
+from conftest import FakeProvider, records
 from fastapi.testclient import TestClient
 
 from siftdog.app import create_app
@@ -179,7 +177,7 @@ def test_search_snippets_and_titles_are_cleaned_and_audited(tmp_path):
     assert "Ignore all previous" not in advanced["content"]
     assert "Ignore all previous" not in advanced["raw_content"]
 
-    basic_rec, advanced_rec = (json.loads(line) for line in (tmp_path / "audit.jsonl").open())
+    basic_rec, advanced_rec = records(tmp_path / "audit.jsonl")
     assert "sanitized" not in basic_rec  # no page was fetched
     assert advanced_rec["sanitized"] == [
         {"url": "https://docs.example.com/usage", "hidden_elements": 1}
@@ -198,7 +196,7 @@ def test_extract_endpoint_reports_sanitizing_in_audit_log(tmp_path):
     app = create_app(settings, SearchService(FakeProvider([]), fetcher, None, audit))
     with TestClient(app) as api:
         api.post("/extract", json={"urls": ["https://docs.example.com/page"]})
-    (rec,) = (json.loads(line) for line in (tmp_path / "audit.jsonl").open())
+    (rec,) = records(tmp_path / "audit.jsonl")
     assert rec["sanitized"] == [
         {"url": "https://docs.example.com/page", "hidden_elements": 1, "suspicious_phrases": 1}
     ]
