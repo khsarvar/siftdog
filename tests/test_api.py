@@ -1,3 +1,4 @@
+import pytest
 from conftest import FakeAnswerer
 
 
@@ -74,6 +75,27 @@ def test_extract(make_client):
     assert body["failed_results"] == [
         {"url": "https://docs.example.com/missing", "error": "HTTP 404"}
     ]
+
+
+def test_extract_reports_a_malformed_url_as_failed(make_client):
+    with make_client() as client:
+        resp = client.post(
+            "/extract",
+            json={"urls": ["https://docs.example.com/usage", "http://example.com:99999/"]},
+        )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert [r["url"] for r in body["results"]] == ["https://docs.example.com/usage"]
+    assert [r["url"] for r in body["failed_results"]] == ["http://example.com:99999/"]
+    assert body["failed_results"][0]["error"].startswith("invalid URL")
+
+
+@pytest.mark.parametrize("endpoint", ["/crawl", "/map"])
+def test_unparseable_start_url_is_400(make_client, endpoint):
+    with make_client() as client:
+        resp = client.post(endpoint, json={"url": "http://[oops/"})
+    assert resp.status_code == 400
+    assert resp.json()["detail"]["error"].startswith("invalid url")
 
 
 def test_map_lists_links_without_leaving_domain(make_client):

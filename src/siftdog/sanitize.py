@@ -86,11 +86,18 @@ def _is_hidden(el: lxml.html.HtmlElement) -> bool:
     return bool(style and _HIDING_STYLE.search(style))
 
 
+# lxml refuses a str that opens with an XML declaration naming an encoding ("Unicode strings with
+# encoding declaration are not supported"). The text is decoded already, so the declaration has
+# nothing left to say; left in, a page could opt out of hidden-content removal by starting with it.
+_XML_DECLARATION = re.compile(r"\A\s*<\?xml\b[^>]*>")
+
+
 def parse_html(html: str) -> lxml.html.HtmlElement:
     """Parse with a new parser. lxml.html's default parser is one object shared by all threads,
     and a thread whose first parse uses it adopts the string dictionary of the thread that used
     it last. Extraction runs in worker threads, and two threads writing one dictionary corrupt
     it and crash the process, as trafilatura found with its own shared parser (its issue #925)."""
+    html = _XML_DECLARATION.sub("", html, count=1)
     return lxml.html.fromstring(html, parser=lxml.html.HTMLParser())
 
 

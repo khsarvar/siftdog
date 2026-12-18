@@ -171,7 +171,11 @@ def scope_traversal(
     service: SearchService, settings: Settings, req: MapRequest, policy: Policy, endpoint: str
 ) -> None:
     admit(service, policy, endpoint)
-    if not policy.allows_url(normalize_start_url(req.url)):
+    try:
+        start_url = normalize_start_url(req.url)
+    except ValueError as e:  # urllib can't parse it, e.g. an unclosed IPv6 bracket
+        raise OperationError(400, f"invalid url: {e}") from e
+    if not policy.allows_url(start_url):
         raise OperationError(403, f"{req.url} is outside the domains key '{policy.name}' may reach")
     req.limit = min(req.limit, settings.crawl_max_limit, policy.max_crawl_pages or req.limit)
 

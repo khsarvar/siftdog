@@ -12,7 +12,9 @@
 """
 
 import asyncio
+import codecs
 import ipaddress
+import re
 import socket
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -43,10 +45,30 @@ class Page:
     content_type: str
 
 
+# IPv6 prefixes whose last 32 bits are an IPv4 address the packet reaches: NAT64's well-known
+# prefix (RFC 6052; DNS64 resolvers answer with it for every IPv4-only host) and the deprecated
+# IPv4-compatible form (::a.b.c.d). 6to4 (2002::/16) is unwrapped by `sixtofour`.
+_EMBEDS_IPV4 = (ipaddress.ip_network("64:ff9b::/96"), ipaddress.ip_network("::/96"))
+# Local-use NAT64 (RFC 8215) puts the IPv4 address where the operator chose: refuse it.
+_LOCAL_NAT64 = ipaddress.ip_network("64:ff9b:1::/48")
+
+
 def _is_public(ip: str) -> bool:
     addr = ipaddress.ip_address(ip)
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
-        addr = addr.ipv4_mapped
+    if isinstance(addr, ipaddress.IPv4Address):
+        return addr.is_global
+    if addr.ipv4_mapped:
+        return addr.ipv4_mapped.is_global
+    # Python counts these as global, but they can lead to internal hosts: NAT64 and 6to4
+    # addresses through the IPv4 address inside them, deprecated site-local ones (fec0::/10)
+    # through networks that still route them.
+    if addr in _LOCAL_NAT64 or addr.is_site_local:
+        return False
+    embedded = addr.sixtofour
+    if embedded is None and any(addr in net for net in _EMBEDS_IPV4):
+        embedded = ipaddress.IPv4Address(int(addr) & 0xFFFF_FFFF)
+    if embedded is not None and not embedded.is_global:
+        return False
     return addr.is_global
 
 
@@ -71,7 +93,7 @@ class PublicOnlyBackend(httpcore.AsyncNetworkBackend):
                 ips = await self._resolve(host, port)
         except TimeoutError as e:
             raise httpcore.ConnectTimeout(f"DNS resolution timed out for {host}") from e
-        except OSError as e:
+        except (OSError, UnicodeError) as e:  # UnicodeError: a hostname IDNA can't encode
             raise httpcore.ConnectError(f"DNS resolution failed for {host}: {e}") from e
         if not ips or not all(_is_public(ip) for ip in ips):
             raise httpcore.ConnectError(f"{host} resolves to a non-public address")
@@ -121,13 +143,24 @@ class Fetcher:
         like the address checks, so a redirect can't lead outside the allowed domains."""
         async with self._semaphore:
             try:
-                page = await self._fetch(url, allow)
+                page = await self._fetch_by_deadline(url, allow)
             except FetchError as e:
                 outcome = "blocked" if str(e) == BLOCKED else "error"
                 note_fetch(url, outcome=outcome, error=str(e))
                 raise
             note_fetch(url, outcome="ok", final_url=page.url)
             return page
+
+    async def _fetch_by_deadline(self, url: str, allow: Callable[[str], bool] | None) -> Page:
+        """FETCH_TIMEOUT bounds the whole fetch, redirects and body included. httpx's timeout
+        applies to each network operation, so a server sending a byte every few seconds would
+        otherwise hold one of the fetch slots, which all keys share, for as long as it liked."""
+        timeout = self._settings.fetch_timeout
+        try:
+            async with asyncio.timeout(timeout):
+                return await self._fetch(url, allow)
+        except TimeoutError:
+            raise FetchError(f"timed out after {timeout:g}s") from None
 
     async def _fetch(self, url: str, allow: Callable[[str], bool] | None = None) -> Page:
         for _ in range(MAX_REDIRECTS + 1):
@@ -144,7 +177,10 @@ class Fetcher:
                         location = resp.headers.get("location")
                         if not location:
                             raise FetchError(f"redirect without location ({resp.status_code})")
-                        url = urljoin(url, location)
+                        try:
+                            url = urljoin(url, location)
+                        except ValueError as e:  # e.g. an unclosed IPv6 bracket: http://[x
+                            raise FetchError(f"invalid redirect location: {e}") from e
                         continue
                     if resp.status_code >= 400:
                         raise FetchError(f"HTTP {resp.status_code}")
@@ -153,7 +189,7 @@ class Fetcher:
                         raise FetchError(f"unsupported content type: {content_type}")
                     body = await self._read_limited(resp)
                     return Page(url=str(resp.url), html=body, content_type=content_type)
-            except httpx.HTTPError as e:
+            except (httpx.HTTPError, httpx.InvalidURL) as e:
                 raise FetchError(f"{type(e).__name__}: {e}") from e
         raise FetchError("too many redirects")
 
@@ -164,10 +200,15 @@ class Fetcher:
             if size > self._settings.fetch_max_bytes:
                 raise FetchError("response too large")
             chunks.append(chunk)
-        return b"".join(chunks).decode(resp.encoding or "utf-8", errors="replace")
+        body = b"".join(chunks)
+        return body.decode(_encoding(resp, body), errors="replace")
 
     async def _check_url(self, url: str, allow: Callable[[str], bool] | None = None) -> None:
-        parts = urlsplit(url)
+        try:
+            parts = urlsplit(url)
+            port = parts.port  # ValueError when out of range or not a number
+        except ValueError as e:
+            raise FetchError(f"invalid URL: {e}") from e
         if parts.scheme not in ("http", "https") or not parts.hostname:
             raise FetchError("only absolute http(s) URLs are supported")
         if allow is not None and not allow(url):
@@ -176,9 +217,51 @@ class Fetcher:
             return
         try:
             infos = await asyncio.get_running_loop().getaddrinfo(
-                parts.hostname, parts.port, type=socket.SOCK_STREAM
+                parts.hostname, port, type=socket.SOCK_STREAM
             )
         except socket.gaierror as e:
             raise FetchError(f"DNS resolution failed: {e}") from e
+        except UnicodeError as e:  # a label IDNA refuses: empty, or over 63 characters
+            raise FetchError(f"invalid hostname: {e}") from e
         if not all(_is_public(info[4][0]) for info in infos):
             raise FetchError("URL resolves to a non-public address")
+
+
+_BOMS = (
+    (codecs.BOM_UTF8, "utf-8-sig"),
+    (codecs.BOM_UTF16_LE, "utf-16"),
+    (codecs.BOM_UTF16_BE, "utf-16"),
+)
+# <meta charset="x">, <meta http-equiv="Content-Type" content="text/html; charset=x"> and
+# <?xml ... encoding="x"?>, looked for in the first bytes as browsers do.
+_DECLARED_CHARSET = re.compile(
+    rb"<meta[^>]+charset\s*=\s*[\"']?\s*([a-z0-9_.:-]+)"
+    rb"|<\?xml[^>]+encoding\s*=\s*[\"']([a-z0-9_.:-]+)",
+    re.IGNORECASE,
+)
+
+
+def _encoding(resp: httpx.Response, body: bytes) -> str:
+    """How to decode a page, in the HTML standard's order: a byte order mark, the Content-Type
+    charset, the charset the page declares, UTF-8. httpx reads only the header and falls back
+    to UTF-8, which garbles pages that name their charset only in a <meta> tag."""
+    for bom, name in _BOMS:
+        if body.startswith(bom):
+            return name
+    if header := _known_codec(resp.charset_encoding):
+        return header
+    if declared := _DECLARED_CHARSET.search(body[:2048]):
+        if name := _known_codec((declared.group(1) or declared.group(2)).decode("ascii")):
+            # Read from ASCII-compatible bytes, a UTF-16 declaration can't be right: browsers
+            # use UTF-8 then.
+            return "utf-8" if name.startswith("utf-16") else name
+    return "utf-8"
+
+
+def _known_codec(name: str | None) -> str | None:
+    """Python's name for a charset label, or None for one it doesn't know (ignored, as
+    browsers ignore labels they don't know)."""
+    try:
+        return codecs.lookup(name).name if name else None
+    except LookupError:
+        return None

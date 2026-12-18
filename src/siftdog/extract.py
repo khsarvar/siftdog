@@ -79,23 +79,34 @@ def _images_and_links(url: str, html: str) -> tuple[list[str], list[str]]:
     base = url
     base_tag = tree.find(".//base[@href]")
     if base_tag is not None:
-        base = urljoin(url, base_tag.get("href"))
+        base = _join(url, base_tag.get("href")) or url
 
     # Plain strings: lxml's default "smart" strings keep their element, and so the whole parsed
     # page, alive. urljoin caches its arguments (urlsplit's lru_cache), so the page would
     # outlive this call and be freed on whichever thread evicts it, while the thread that
     # parsed it may be inside libxml2, which isn't safe.
     images = _unique(
-        urljoin(base, src)
+        _join(base, src)
         for src in tree.xpath("//img/@src", smart_strings=False)
         if src and not src.startswith("data:")
     )
     links = _unique(
-        urldefrag(urljoin(base, href))[0]
+        _join(base, href, fragment=False)
         for href in tree.xpath("//a/@href", smart_strings=False)
         if href and not href.startswith(("mailto:", "javascript:", "tel:", "#"))
     )
-    return images, [u for u in links if u.startswith(("http://", "https://"))]
+    links = [u for u in links if u and u.startswith(("http://", "https://"))]
+    return [u for u in images if u], links
+
+
+def _join(base: str, ref: str, *, fragment: bool = True) -> str | None:
+    """`ref` resolved against `base`, or None when urllib can't parse it (an unclosed IPv6
+    bracket like "http://[oops" raises ValueError): one bad link mustn't fail the page."""
+    try:
+        url = urljoin(base, ref)
+        return url if fragment else urldefrag(url)[0]
+    except ValueError:
+        return None
 
 
 def _unique(items) -> list[str]:
