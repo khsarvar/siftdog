@@ -86,29 +86,29 @@ def _is_hidden(el: lxml.html.HtmlElement) -> bool:
     return bool(style and _HIDING_STYLE.search(style))
 
 
-# lxml refuses a str that opens with an XML declaration naming an encoding ("Unicode strings with
-# encoding declaration are not supported"). The text is decoded already, so the declaration has
-# nothing left to say; left in, a page could opt out of hidden-content removal by starting with it.
-_XML_DECLARATION = re.compile(r"\A\s*<\?xml\b[^>]*>")
-
-
 def parse_html(html: str) -> lxml.html.HtmlElement:
     """Parse with a new parser. lxml.html's default parser is one object shared by all threads,
     and a thread whose first parse uses it adopts the string dictionary of the thread that used
     it last. Extraction runs in worker threads, and two threads writing one dictionary corrupt
-    it and crash the process, as trafilatura found with its own shared parser (its issue #925)."""
-    html = _XML_DECLARATION.sub("", html, count=1)
-    return lxml.html.fromstring(html, parser=lxml.html.HTMLParser())
+    it and crash the process, as trafilatura found with its own shared parser (its issue #925).
+
+    The text goes in as UTF-8 bytes with the encoding given, so declarations in the page
+    (<?xml ... encoding=...?>, <meta charset>) are ignored: it's decoded already. lxml refuses a
+    str that starts with an encoding declaration, so a page could otherwise make itself
+    unparseable, and keep its hidden text, with one or two of them."""
+    parser = lxml.html.HTMLParser(encoding="utf-8")
+    return lxml.html.fromstring(html.encode("utf-8", errors="replace"), parser=parser)
 
 
 def strip_hidden_html(html: str) -> tuple[str, int]:
     """The page without hidden elements, and how many of them held text (decorative icons and
     empty containers are removed too but not counted, so the count means hidden text).
-    Unparseable HTML is returned unchanged."""
+    Unparseable HTML comes back empty: what can't be parsed can't be checked for hidden text.
+    (lxml finds nothing to parse only in pages without elements, such as a lone comment.)"""
     try:
         tree = parse_html(html)
     except (ValueError, lxml.etree.ParserError):
-        return html, 0
+        return "", 0
     hidden = [el for el in tree.iter() if isinstance(el, lxml.html.HtmlElement) and _is_hidden(el)]
     # Skip elements inside another hidden element: dropping the ancestor removes them anyway.
     hidden_set = set(hidden)
