@@ -75,7 +75,9 @@ jobs:
       - run: ./mcp-publisher publish
 
   docker:
-    needs: checks
+    # After build, which checks the tag against pyproject.toml and server.json: a mismatched tag
+    # mustn't publish an image (or move `latest`) that no other channel released.
+    needs: [checks, build]
     runs-on: ubuntu-latest
     permissions:
       contents: read
