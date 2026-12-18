@@ -187,8 +187,13 @@ async def test_mojeek_pages_by_what_the_plan_returns():
 @pytest.mark.parametrize(
     "status, message",
     [
-        # What Mojeek sends for a bad key, with HTTP 200 (checked live, Dec 2026).
+        # What Mojeek sends for a bad key and for an account with no credit, with HTTP 200
+        # (checked live, Dec 2026).
         ("Access Denied: invalid key/password", "Mojeek rejected the API key"),
+        (
+            "Access Denied: denied due to insufficient balance",
+            "Mojeek account is out of credit",
+        ),
         ("ERROR: Daily Limit Reached", "Mojeek rate limit or quota exceeded"),
         ("ERROR: cannot parse rust async runtimes", "Mojeek returned an error status"),
     ],

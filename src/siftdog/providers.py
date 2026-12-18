@@ -431,6 +431,8 @@ class MojeekProvider:
         status = str(response.get("status") or "").lower()
         if status == "ok":
             return response
+        if "balance" in status:  # also starts with "Access Denied", but the key is fine
+            raise ProviderError("Mojeek account is out of credit")
         if "access denied" in status or "invalid key" in status:
             raise ProviderError("Mojeek rejected the API key")
         if "limit" in status:
