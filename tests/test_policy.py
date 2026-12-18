@@ -80,6 +80,50 @@ def test_compose_policy_has_no_keys_of_its_own():
     assert not PolicySet.load([], str(path)).auth_required
 
 
+def test_policy_can_be_given_inline():
+    policies = PolicySet.load(["k1"], policy=POLICY.replace("{sha}", "ab" * 32))
+    assert policies.resolve("k-docs").name == "docs-only"
+    assert policies.resolve("k1").blocked_domains == ("other.org",)
+    assert policies.key_counts() == {"API_KEYS": 1, "POLICY": 2}
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "error"),
+    [
+        ({"policy": "not toml ["}, "POLICY is not valid TOML"),
+        ({"policy": "[defaults]\n"}, "unknown section\\(s\\) in POLICY:"),
+        ({"policy": "[default]\n", "policy_file": "policy.toml"}, "POLICY_FILE or POLICY"),
+    ],
+)
+def test_invalid_inline_policy_fails_loudly(kwargs, error):
+    with pytest.raises(PolicyError, match=error):
+        PolicySet.load([], **kwargs)
+
+
+def test_key_file_key_gets_the_default_policy(tmp_path):
+    key_file = tmp_path / "api-key"
+    key_file.write_text("sd_from-file\n")
+    policies = PolicySet.load(["k1"], policy_file(tmp_path), key_file=str(key_file))
+    policy = policies.resolve("sd_from-file")
+    assert policy.name == "key-file" and policy.blocked_domains == ("other.org",)
+    assert policies.key_counts() == {"API_KEYS": 1, "KEY_FILE": 1, "POLICY_FILE": 2}
+
+
+def test_missing_key_file_adds_no_key(tmp_path):
+    assert not PolicySet.load([], key_file=str(tmp_path / "api-key")).auth_required
+
+
+@pytest.mark.parametrize(
+    ("content", "error"),
+    [("", "is empty"), ("two keys\n", "one key"), ("k1\n", "more than once")],
+)
+def test_bad_key_files_fail_loudly(tmp_path, content, error):
+    key_file = tmp_path / "api-key"
+    key_file.write_text(content)
+    with pytest.raises(PolicyError, match=error):
+        PolicySet.load(["k1"], key_file=str(key_file))
+
+
 def test_key_sections_inherit_default_and_api_keys_get_default(tmp_path):
     policies = PolicySet.load(["k-plain"], policy_file(tmp_path))
     docs = policies.resolve("k-docs")

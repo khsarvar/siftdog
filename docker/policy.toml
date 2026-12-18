@@ -2,12 +2,13 @@
 # Edit it, then apply it with `docker compose restart api`. Every setting is described in
 # policy.example.toml at the root of the repository.
 #
-# There are no keys in this file: the server won't start until you give it your own, in .env
-# (API_KEYS=...) or as a [keys.<name>] section below.
+# Never put a key in this file: it is public, so it would be the same key on every install.
+# With no keys set, Siftdog makes one on its first start and keeps it in the siftdog-data volume.
+# Your own keys go in .env (API_KEYS=...), or below as [keys.<name>] with key_sha256.
 
 [default]
-# Rules for the keys in API_KEYS (named api-key-1, api-key-2, ... in the audit log), and the
-# starting point for every [keys.<name>] section below.
+# Rules for the key Siftdog made (named key-file in the audit log) and the keys in API_KEYS
+# (api-key-1, api-key-2, ...), and the starting point for every [keys.<name>] section below.
 requests_per_minute = 60
 daily_requests = 5000            # resets at 00:00 UTC
 max_crawl_pages = 50             # cap on how many pages one /crawl or /map may cover

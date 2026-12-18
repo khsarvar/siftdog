@@ -1,3 +1,5 @@
+import asyncio
+import contextlib
 import logging
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -31,6 +33,7 @@ from .operations import OperationError, run_crawl, run_extract, run_map, run_sea
 from .policy import Policy, PolicySet
 from .providers import build_provider
 from .search import SearchService
+from .search_check import check_search
 
 log = logging.getLogger(__name__)
 bearer = HTTPBearer(auto_error=False)
@@ -103,7 +106,7 @@ def create_app(
     settings = settings or get_settings()
     # Loaded here so an invalid POLICY_FILE stops the server before it serves anything.
     if policies is None:
-        policies = PolicySet.load(settings.api_keys, settings.policy_file)
+        policies = PolicySet.from_settings(settings)
 
     mcp = build_mcp(lambda: app.state.service, settings, policies)
     mcp_http = mcp.streamable_http_app(transport_security=transport_security(settings))
@@ -117,7 +120,14 @@ def create_app(
                 yield
             else:
                 async with service_context(settings) as app.state.service:
-                    yield
+                    # In the background: SearXNG may still be starting, and serving mustn't wait.
+                    check = asyncio.create_task(check_search(app.state.service.provider))
+                    try:
+                        yield
+                    finally:
+                        check.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await check
 
     app = FastAPI(title="siftdog", version=__version__, lifespan=lifespan)
 

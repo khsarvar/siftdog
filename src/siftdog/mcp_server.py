@@ -72,7 +72,7 @@ def transport_security(settings: Settings) -> TransportSecuritySettings:
 def build_mcp(
     get_service: Callable[[], SearchService], settings: Settings, policies: PolicySet | None = None
 ) -> MCPServer:
-    policies = policies or PolicySet.load(settings.api_keys, settings.policy_file)
+    policies = policies or PolicySet.from_settings(settings)
 
     def policy_for(ctx: Context) -> Policy:
         """Over HTTP, RequireApiKey put the caller's policy in the request state. Over stdio

@@ -137,11 +137,33 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           name: dist
           path: dist/
+      # The README's quick start downloads releases/latest/download/compose.yml: docker/compose.yml
+      # with the image pinned to this version, so a download always runs the release it came from.
+      - name: Make compose.yml for this version
+        run: |
+          image="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          pinned="    image: $image:${GITHUB_REF_NAME#v}"
+          sed "s|^    image: $image:latest\$|$pinned|" docker/compose.yml > compose.yml
+          if ! grep -qxF "$pinned" compose.yml; then
+            echo "::error::docker/compose.yml has no '    image: $image:latest' line to pin"
+            exit 1
+          fi
+          docker compose -f compose.yml config --quiet
+      # "Latest" (and with it releases/latest/download/compose.yml) follows the highest stable
+      # version, like the Docker `latest` tag: a patch to an older line mustn't take it over.
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+        run: |
+          highest=$(git ls-remote --tags --refs origin | sed 's|.*refs/tags/||' \
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)
+          latest=false
+          if [ "$GITHUB_REF_NAME" = "$highest" ]; then latest=true; fi
+          echo "Highest stable tag: ${highest:-none}; marking this release latest: $latest"
+          gh release create "$GITHUB_REF_NAME" dist/* compose.yml --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes --latest="$latest"

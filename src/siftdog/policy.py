@@ -2,7 +2,7 @@
 it may request LLM answers, how many pages one crawl may fetch, and how many requests it may
 make per minute and per day.
 
-Policies come from a TOML file named by POLICY_FILE:
+Policies come from a TOML file named by POLICY_FILE, or the same TOML inline in POLICY:
 
     [default]                       # every key without its own section, and anonymous callers
     blocked_domains = ["internal.example.com"]
@@ -17,7 +17,8 @@ Policies come from a TOML file named by POLICY_FILE:
     max_crawl_pages = 20
 
 A key section inherits every field it leaves out from [default]. Keys in API_KEYS get the
-[default] policy and are named api-key-1, api-key-2, ... in order. Limits are counted per key.
+[default] policy and are named api-key-1, api-key-2, ... in order; the key in KEY_FILE gets it
+too, named key-file (see keyfile.py). Limits are counted per key.
 Domains match themselves and their subdomains.
 
 Rate limits are counted in memory, per server process, and reset when it restarts.
@@ -32,10 +33,16 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
+from .keyfile import KeyFileError, read_key
+
+if TYPE_CHECKING:
+    from .config import Settings
+
 ENDPOINTS = frozenset({"search", "extract", "crawl", "map"})
+KEY_FILE_NAME = "key-file"  # the name of KEY_FILE's key in errors and the audit log
 _FIELDS = {
     "allowed_domains",
     "blocked_domains",
@@ -122,6 +129,7 @@ def _parse(name: str, raw: dict[str, Any], base: Policy) -> Policy:
 class _KeyEntry:
     digest: bytes  # sha256 of the key; keys are compared by digest in constant time
     policy: Policy
+    source: str  # where the key came from: API_KEYS, KEY_FILE, POLICY_FILE or POLICY
 
 
 def _digest(key: str) -> bytes:
@@ -137,6 +145,13 @@ class PolicySet:
     def auth_required(self) -> bool:
         return bool(self.entries)
 
+    def key_counts(self) -> dict[str, int]:
+        """How many keys came from each source, in the order they were loaded."""
+        counts: dict[str, int] = {}
+        for entry in self.entries:
+            counts[entry.source] = counts.get(entry.source, 0) + 1
+        return counts
+
     def resolve(self, key: str | None) -> Policy | None:
         """The caller's policy, or None if a key is required and this one isn't valid."""
         if not self.entries:
@@ -151,8 +166,22 @@ class PolicySet:
         return match
 
     @classmethod
-    def load(cls, api_keys: list[str], policy_file: str = "") -> "PolicySet":
+    def from_settings(cls, settings: "Settings") -> "PolicySet":
+        return cls.load(
+            settings.api_keys,
+            settings.policy_file,
+            policy=settings.policy,
+            key_file=settings.key_file,
+        )
+
+    @classmethod
+    def load(
+        cls, api_keys: list[str], policy_file: str = "", *, policy: str = "", key_file: str = ""
+    ) -> "PolicySet":
         raw: dict[str, Any] = {}
+        source = "POLICY" if policy.strip() else "POLICY_FILE"
+        if policy_file and policy.strip():
+            raise PolicyError("set POLICY_FILE or POLICY, not both")
         if policy_file:
             path = Path(policy_file)
             try:
@@ -161,16 +190,30 @@ class PolicySet:
                 raise PolicyError(f"cannot read POLICY_FILE {policy_file}: {e.strerror}") from e
             except tomllib.TOMLDecodeError as e:
                 raise PolicyError(f"POLICY_FILE {policy_file} is not valid TOML: {e}") from e
+        elif policy.strip():
+            try:
+                raw = tomllib.loads(policy)
+            except tomllib.TOMLDecodeError as e:
+                raise PolicyError(f"POLICY is not valid TOML: {e}") from e
         unknown = set(raw) - {"default", "keys"}
         if unknown:
-            raise PolicyError(f"unknown section(s) in POLICY_FILE: {', '.join(sorted(unknown))}")
+            raise PolicyError(f"unknown section(s) in {source}: {', '.join(sorted(unknown))}")
         default = _parse("default", raw.get("default", {}), UNRESTRICTED)
         if "key" in raw.get("default", {}) or "key_sha256" in raw.get("default", {}):
             raise PolicyError("[default] can't have a key; put keys under [keys.<name>]")
         entries = [
-            _KeyEntry(_digest(k), replace(default, name=f"api-key-{i}"))
+            _KeyEntry(_digest(k), replace(default, name=f"api-key-{i}"), "API_KEYS")
             for i, k in enumerate(api_keys, 1)
         ]
+        if key_file:
+            try:
+                file_key = read_key(key_file)
+            except KeyFileError as e:
+                raise PolicyError(str(e)) from e
+            if file_key is not None:
+                entries.append(
+                    _KeyEntry(_digest(file_key), replace(default, name=KEY_FILE_NAME), "KEY_FILE")
+                )
         for name, section in (raw.get("keys") or {}).items():
             if not isinstance(section, dict):
                 raise PolicyError(f"[keys.{name}] must be a table")
@@ -189,13 +232,18 @@ class PolicySet:
                     raise PolicyError(f"[{label}]: key_sha256 must be 64 hex characters")
             else:
                 raise PolicyError(f"[{label}]: needs key or key_sha256")
-            entries.append(_KeyEntry(digest, policy))
+            entries.append(_KeyEntry(digest, policy, source))
         digests = [e.digest for e in entries]
         if len(set(digests)) != len(digests):
-            raise PolicyError("the same key appears more than once in API_KEYS / POLICY_FILE")
+            raise PolicyError(
+                f"the same key appears more than once in API_KEYS / KEY_FILE / {source}"
+            )
         names = [e.policy.name for e in entries]
         if len(set(names)) != len(names):
-            raise PolicyError("key names must be unique (api-key-N is used for API_KEYS)")
+            raise PolicyError(
+                "key names must be unique (api-key-N is used for API_KEYS, "
+                f"{KEY_FILE_NAME} for KEY_FILE)"
+            )
         return cls(default=default, entries=entries)
 
 

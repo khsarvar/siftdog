@@ -21,6 +21,12 @@ class Settings(BaseSettings):
     allow_no_auth: bool = False
     # TOML file of per-key policies (domains, endpoints, rate limits); see policy.py.
     policy_file: str = ""
+    # The same TOML given inline, for a single-file Docker Compose setup. Set one or the other.
+    policy: str = ""
+    # File holding one more API key, named "key-file" in the audit log. When the server would
+    # otherwise refuse to start (no keys, listening beyond localhost), it writes a new key here
+    # instead. The Docker image sets it to /data/api-key.
+    key_file: str = ""
     # Audit log of every operation (JSON lines): "-" (stdout, the default), "stderr", a file
     # path, or "off".
     audit_log: str = "-"

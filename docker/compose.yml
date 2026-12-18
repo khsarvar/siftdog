@@ -1,0 +1,126 @@
+# Siftdog and SearXNG in one file. In an empty folder:
+#
+#   curl -fsSLO https://github.com/siftdog/siftdog/releases/latest/download/compose.yml
+#   docker compose up
+#
+# On its first start Siftdog makes an API key, prints it, and keeps it in the siftdog-data
+# volume; `docker compose exec api siftdog key` prints it again. Each request is one JSON line
+# in the audit log: `docker compose logs api`. To use your own keys or a search API key, put
+# them in a .env file next to this one (see .env.example in the repository).
+#
+# Each release has a copy of this file with the image pinned to that version. The repository's
+# docker-compose.yml runs the same services from a checkout (`docker compose up --build`).
+name: siftdog
+
+services:
+  api:
+    image: ghcr.io/siftdog/siftdog:latest
+    ports:
+      - "8000:8000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      SEARXNG_URL: http://searxng:8080
+      # With no other keys, Siftdog makes one here on first start, kept in the siftdog-data volume.
+      KEY_FILE: /data/api-key
+      # The rules for every key: edit them here, then apply them with `docker compose up -d`.
+      # policy.example.toml in the repository describes every setting.
+      POLICY: |
+        [default]
+        # Rules for every key without its own [keys.<name>] section below, including the key
+        # Siftdog made (named key-file in the audit log) and those in API_KEYS.
+        requests_per_minute = 60
+        daily_requests = 5000            # resets at 00:00 UTC
+        max_crawl_pages = 50             # cap on how many pages one /crawl or /map may cover
+        # allowed_domains = ["docs.python.org", "github.com"]   # only these sites (and subdomains)
+        # blocked_domains = ["internal.example.com"]
+
+        # Give each agent its own key and rules. Store the key's SHA-256 rather than the key,
+        # so this file is safe to keep in version control:
+        #   printf %s '<the key>' | sha256sum      (macOS: shasum -a 256)
+        #
+        # [keys.docs-agent]
+        # key_sha256 = "<64 hex characters>"
+        # allowed_domains = ["docs.python.org", "github.com"]
+        # endpoints = ["search", "extract"]       # any of: search, extract, crawl, map
+        # allow_answers = false                   # refuse include_answer
+    volumes:
+      - siftdog-data:/data # holds KEY_FILE
+    healthcheck: # lets `docker compose up --wait` return once the API answers
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request as u; u.urlopen('http://127.0.0.1:8000/health', timeout=2)
+      interval: 5s
+      timeout: 3s
+      retries: 3
+      start_period: 30s
+    depends_on:
+      - searxng
+
+  searxng:
+    image: searxng/searxng:latest
+    # Its logs stay out of `docker compose up`; read them with `docker compose logs searxng`.
+    attach: false
+    environment:
+      SEARXNG_SECRET: ${SEARXNG_SECRET:-change-me}
+      # The image listens on "::" by default, which fails on hosts without IPv6 ("Address family
+      # not supported by protocol"). The Compose network is IPv4, so listen there.
+      GRANIAN_HOST: 0.0.0.0
+    configs:
+      # After editing its settings below, apply them with
+      # `docker compose up -d --force-recreate searxng`.
+      - source: searxng-settings
+        target: /etc/searxng/settings.yml
+    # Not published to the host by default; uncomment to debug SearXNG directly.
+    # ports:
+    #   - "8080:8080"
+
+volumes:
+  siftdog-data:
+
+configs:
+  searxng-settings:
+    content: |
+      # Minimal SearXNG config for siftdog. Inherits SearXNG defaults; overrides what the API needs
+      # (the JSON output format, off by default; no bot limiter for server-to-server use) and enables
+      # more web engines.
+      use_default_settings: true
+
+      server:
+        # Override via SEARXNG_SECRET in docker-compose / environment.
+        secret_key: "change-me"
+        limiter: false
+        image_proxy: false
+
+      search:
+        safe_search: 0
+        formats:
+          - html
+          - json
+
+      # SearXNG's defaults query only three web engines (Brave, DuckDuckGo, Google CSE). Engines
+      # rate-limit or CAPTCHA an IP that searches a lot, and when all three were blocked every search
+      # came back empty. These add more independent sources so a search only fails when all of them
+      # are blocked at once. Every query still goes to every enabled engine, so this improves
+      # resilience, not per-engine load.
+      #
+      # Checked working 2026-09-25. Not enabled because they failed that check: bing (connection
+      # errors), qwant (CAPTCHA), mwmbl (timeouts), yep (HTTP errors).
+      # Also available: `- {name: yandex, disabled: false}` (worked, but off by default for users with
+      # privacy or jurisdiction concerns).
+      engines:
+        - name: google
+          disabled: false
+        - name: startpage # Google results via Startpage
+          disabled: false
+          inactive: false
+        - name: yahoo # Bing's index
+          disabled: false
+        - name: duckduckgo web
+          disabled: false
+        - name: mojeek # independent index
+          disabled: false
+          inactive: false

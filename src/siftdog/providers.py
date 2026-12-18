@@ -20,6 +20,10 @@ class ProviderError(Exception):
     pass
 
 
+class ProviderUnreachable(ProviderError):
+    """The backend couldn't be reached at all (connection refused, timeout, DNS)."""
+
+
 @dataclass
 class Hit:
     title: str
@@ -47,6 +51,7 @@ class SearchProvider(Protocol):
 _TIME_RANGES = {"d": "day", "w": "week", "m": "month", "y": "year"}
 _TIME_DAYS = {"day": 1, "week": 7, "month": 31, "year": 365}
 TIMEOUT = 20
+PROBE_QUERY = "open source software"  # fixed and harmless: `SearxngProvider.probe` sends it
 
 
 def normalize_time_range(time_range: str | None) -> str | None:
@@ -103,6 +108,20 @@ class SearxngProvider:
     def __init__(self, client: httpx.AsyncClient, base_url: str):
         self._client = client
         self._base_url = base_url.rstrip("/")
+
+    @property
+    def base_url(self) -> str:
+        return self._base_url
+
+    async def probe(self) -> tuple[int, list[str], list[str]]:
+        """Send PROBE_QUERY: (number of results, engines that answered, engines that failed as
+        "name (reason)"). For the startup check; raises ProviderError like `search`."""
+        results, failed = await self._query({"q": PROBE_QUERY, "categories": "general"})
+        answered: dict[str, None] = {}
+        for r in results:
+            engines = r.get("engines") or [r.get("engine")]
+            answered.update(dict.fromkeys(e for e in engines if isinstance(e, str) and e))
+        return len(results), list(answered), failed
 
     async def search(
         self,
@@ -172,6 +191,8 @@ class SearxngProvider:
         # request URL, which carries the query.
         except httpx.HTTPStatusError as e:
             raise ProviderError(f"SearXNG returned HTTP {e.response.status_code}") from None
+        except httpx.TransportError as e:  # connection refused, timeout, DNS
+            raise ProviderUnreachable(f"SearXNG request failed: {type(e).__name__}") from None
         except (httpx.HTTPError, ValueError) as e:
             raise ProviderError(f"SearXNG request failed: {type(e).__name__}") from None
         failed = [
