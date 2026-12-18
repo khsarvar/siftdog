@@ -38,6 +38,15 @@ from .search_check import check_search
 log = logging.getLogger(__name__)
 bearer = HTTPBearer(auto_error=False)
 UNAUTHORIZED = "Unauthorized: missing or invalid API key"
+# A locked server (KEY_STORE set, no key made yet) says how to get one.
+NO_KEYS_YET = (
+    "Unauthorized: this server has no API keys yet. Its operator makes one for each agent "
+    "with `siftdog keys create <agent-name>`; send it as 'Authorization: Bearer <key>'"
+)
+
+
+def unauthorized(policies: PolicySet) -> str:
+    return UNAUTHORIZED if policies.has_keys else NO_KEYS_YET
 
 
 @asynccontextmanager
@@ -80,9 +89,10 @@ class RequireApiKey:
         if scope["type"] == "http":
             policy = self.policies.resolve(self._key(scope))
             if policy is None:
+                error = unauthorized(self.policies)
                 if audit := self.get_audit():
-                    audit.refusal("mcp", 401, UNAUTHORIZED)
-                response = JSONResponse({"detail": {"error": UNAUTHORIZED}}, status_code=401)
+                    audit.refusal("mcp", 401, error)
+                response = JSONResponse({"detail": {"error": error}}, status_code=401)
                 await response(scope, receive, send)
                 return
             scope.setdefault("state", {})[POLICY_STATE] = policy
@@ -145,9 +155,10 @@ def create_app(
     ) -> Policy:
         policy = policies.resolve(creds.credentials if creds else body.api_key)
         if policy is None:
+            error = unauthorized(policies)
             if audit := current_audit():
-                audit.refusal(event, 401, UNAUTHORIZED)
-            raise HTTPException(401, detail={"error": UNAUTHORIZED})
+                audit.refusal(event, 401, error)
+            raise HTTPException(401, detail={"error": error})
         return policy
 
     def failed(e: OperationError) -> HTTPException:

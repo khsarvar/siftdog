@@ -1,12 +1,15 @@
 # Siftdog and SearXNG in one file. In an empty folder:
 #
 #   curl -fsSLO https://github.com/siftdog/siftdog/releases/latest/download/compose.yml
-#   docker compose up
+#   docker compose up -d --wait
 #
-# On its first start Siftdog makes an API key, prints it, and keeps it in the siftdog-data
-# volume; `docker compose exec api siftdog key` prints it again. Each request is one JSON line
-# in the audit log: `docker compose logs api`. To use your own keys or a search API key, put
-# them in a .env file next to this one (see .env.example in the repository).
+# Then make a key for each agent that will use it (it's shown once; Siftdog keeps only a hash):
+#
+#   docker compose exec api siftdog keys create claude-code
+#
+# Each request is one JSON line in the audit log, under the agent's name: `docker compose logs
+# api`. Search API keys and other settings go in a .env file next to this one (see .env.example
+# in the repository).
 #
 # Each release has a copy of this file with the image pinned to that version. The repository's
 # docker-compose.yml runs the same services from a checkout (`docker compose up --build`).
@@ -22,31 +25,28 @@ services:
         required: false
     environment:
       SEARXNG_URL: http://searxng:8080
-      # With no other keys, Siftdog makes one here on first start, kept in the siftdog-data volume.
-      KEY_FILE: /data/api-key
+      # The keys `siftdog keys create` makes, as hashes, in the siftdog-data volume.
+      KEY_STORE: /data/keys.json
       # The rules for every key: edit them here, then apply them with `docker compose up -d`.
       # policy.example.toml in the repository describes every setting.
       POLICY: |
         [default]
-        # Rules for every key without its own [keys.<name>] section below, including the key
-        # Siftdog made (named key-file in the audit log) and those in API_KEYS.
+        # Rules for every agent without its own [keys.<name>] section below.
         requests_per_minute = 60
         daily_requests = 5000            # resets at 00:00 UTC
         max_crawl_pages = 50             # cap on how many pages one /crawl or /map may cover
         # allowed_domains = ["docs.python.org", "github.com"]   # only these sites (and subdomains)
         # blocked_domains = ["internal.example.com"]
 
-        # Give each agent its own key and rules. Store the key's SHA-256 rather than the key,
-        # so this file is safe to keep in version control:
-        #   printf %s '<the key>' | sha256sum      (macOS: shasum -a 256)
+        # Give an agent its own rules in a section named after it; its key, made with
+        # `siftdog keys create docs-agent`, gets them. Never put a key in this file.
         #
         # [keys.docs-agent]
-        # key_sha256 = "<64 hex characters>"
         # allowed_domains = ["docs.python.org", "github.com"]
         # endpoints = ["search", "extract"]       # any of: search, extract, crawl, map
         # allow_answers = false                   # refuse include_answer
     volumes:
-      - siftdog-data:/data # holds KEY_FILE
+      - siftdog-data:/data # holds KEY_STORE
     healthcheck: # lets `docker compose up --wait` return once the API answers
       test:
         - CMD

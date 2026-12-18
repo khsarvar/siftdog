@@ -2,7 +2,6 @@
 
 import logging
 import logging.config
-import os
 
 import httpx
 import pytest
@@ -11,7 +10,7 @@ from uvicorn.config import LOGGING_CONFIG
 from siftdog import __main__ as cli
 from siftdog.__main__ import configure_logging, stdio_settings, uvicorn_log_config
 from siftdog.config import Settings
-from siftdog.keyfile import fingerprint
+from siftdog.keys import KEY_PATTERN, create, read_store
 from siftdog.policy import PolicySet
 
 
@@ -56,10 +55,10 @@ def test_refuses_to_listen_beyond_localhost_without_keys(serve, capsys, host):
     err = capsys.readouterr().err
     address = f"[{host}]:8000" if ":" in host else f"{host}:8000"
     assert f"refusing to listen on {address} without API keys" in err
-    # The message carries the fix for each way of running it.
-    assert "openssl rand -hex 32" in err
-    assert "docker run -e API_KEYS=<key>" in err
-    assert "API_KEYS=<key> to the .env file" in err
+    # The message carries the fix.
+    assert "export KEY_STORE=~/.siftdog/keys.json" in err
+    assert "siftdog keys create <agent-name>" in err
+    assert "--print-toml" in err
     assert "ALLOW_NO_AUTH=true" in err
 
 
@@ -136,127 +135,128 @@ def test_keyed_providers_are_not_checked_at_startup(serve, capsys):
     assert "Search: brave (not checked at startup" in capsys.readouterr().err
 
 
-# KEY_FILE: a key made on first start instead of refusing to start
+# KEY_STORE: start locked, and make a named key per agent with `siftdog keys`
 
 
-def test_makes_a_key_instead_of_refusing_when_key_file_is_set(serve, capsys, tmp_path):
-    key_file = tmp_path / "data" / "api-key"
-    (call,) = serve(["--host", "0.0.0.0"], key_file=str(key_file))
+def test_with_a_key_store_it_starts_locked_instead_of_refusing(serve, capsys, tmp_path):
+    path = tmp_path / "keys.json"
+    (call,) = serve(["--host", "0.0.0.0"], key_store=str(path))
     assert call["host"] == "0.0.0.0"
-    key = key_file.read_text().strip()
-    assert key.startswith("sd_") and len(key) == 67
-    assert key_file.stat().st_mode & 0o777 == 0o600
-    policies = PolicySet.from_settings(Settings(key_file=str(key_file), _env_file=None))
-    assert policies.resolve(key).name == "key-file" and policies.resolve("other") is None
+    assert not path.exists()  # nothing is made for anyone
     err = capsys.readouterr().err
-    # Shown in full this once, with requests to try that already carry it.
-    assert f"saved in {key_file}:\n  {key}\n" in err
-    assert f'-H "Authorization: Bearer {key}"' in err
-    assert f'--header "Authorization: Bearer {key}"' in err
-    assert "on http://localhost:8000" in err
-
-
-def test_later_starts_reuse_the_key_and_show_only_its_start(serve, capsys, tmp_path):
-    key_file = tmp_path / "api-key"
-    serve(["--host", "0.0.0.0"], key_file=str(key_file))
-    key = key_file.read_text().strip()
-    capsys.readouterr()
-    serve(["--host", "0.0.0.0"], key_file=str(key_file))
-    assert key_file.read_text().strip() == key
-    err = capsys.readouterr().err
-    assert key[3:7] not in err  # nothing of the key's secret part, not even its start
-    assert f"API keys: 1 from KEY_FILE ({fingerprint(key)})\n" in err
-    assert "  Show the key from KEY_FILE with `siftdog key`" in err
+    assert "API keys: none yet, so every request is refused." in err
+    assert "  siftdog keys create <agent-name>\n" in err
+    assert "  (Docker Compose: docker compose exec api siftdog keys create <agent-name>)" in err
     assert "Try a search" not in err
 
 
-@pytest.mark.parametrize(
-    ("argv", "settings"),
-    [
-        ([], {}),  # localhost needs no key
-        (["--host", "0.0.0.0"], {"api_keys": ["k1"]}),  # keys are already set
-        (["--host", "0.0.0.0"], {"allow_no_auth": True}),  # a proxy in front authenticates
-        (["mcp"], {}),
-    ],
-)
-def test_no_key_is_made_when_none_is_needed(serve, tmp_path, argv, settings):
-    key_file = tmp_path / "api-key"
-    serve(argv, key_file=str(key_file), **settings)
-    assert not key_file.exists()
-
-
-@pytest.mark.skipif(os.geteuid() == 0, reason="root can write to a read-only directory")
-def test_a_key_file_that_cant_be_written_is_a_clean_error(serve, capsys, tmp_path):
-    read_only = tmp_path / "read-only"
-    read_only.mkdir(mode=0o500)
-    with pytest.raises(SystemExit) as exit_:
-        serve(["--host", "0.0.0.0"], key_file=str(read_only / "api-key"))
-    assert exit_.value.code == 2
+def test_startup_names_the_agents_and_never_shows_a_key(serve, capsys, tmp_path):
+    path = str(tmp_path / "keys.json")
+    key, _ = create(path, "claude-code")
+    serve(["--host", "0.0.0.0"], key_store=path, api_keys=["k1"])
     err = capsys.readouterr().err
-    assert err.startswith("siftdog: cannot create KEY_FILE") and "Traceback" not in err
-    assert serve.calls == []
+    assert (
+        f"API keys: 1 from API_KEYS, 1 in KEY_STORE {path} (claude-code); keys made or revoked "
+        "apply without a restart\n"
+    ) in err
+    assert key[8:] not in err
 
 
-def test_a_full_disk_on_first_start_is_a_clean_error(serve, capsys, tmp_path, monkeypatch):
-    def no_space(fd):
-        raise OSError(28, "No space left on device")
-
-    monkeypatch.setattr("siftdog.keyfile.os.fsync", no_space)
-    key_file = tmp_path / "api-key"
-    with pytest.raises(SystemExit) as exit_:
-        serve(["--host", "0.0.0.0"], key_file=str(key_file))
-    assert exit_.value.code == 2
-    err = capsys.readouterr().err
-    assert err.startswith(f"siftdog: cannot create KEY_FILE {key_file}: No space left on device")
-    assert not key_file.exists() and serve.calls == []  # the next start can try again
+def keys(serve, argv, **settings):
+    """Run `siftdog keys <argv>`: it never starts a server."""
+    assert serve(["keys", *argv], **settings) == []
 
 
-def test_an_empty_key_file_is_a_clean_error(serve, capsys, tmp_path):
-    key_file = tmp_path / "api-key"
-    key_file.write_text("\n")
-    with pytest.raises(SystemExit):
-        serve(["--host", "0.0.0.0"], key_file=str(key_file))
-    assert f"siftdog: KEY_FILE {key_file} is empty" in capsys.readouterr().err
-    assert serve.calls == []
-
-
-def test_key_prints_the_key_alone_on_stdout(serve, capsys, tmp_path):
-    key_file = tmp_path / "api-key"
-    key_file.write_text("sd_abc123\n")
-    assert serve(["key"], key_file=str(key_file)) == []
-    assert capsys.readouterr().out == "sd_abc123\n"
-
-
-def test_key_rotate_replaces_the_key(serve, capsys, tmp_path):
-    key_file = tmp_path / "api-key"
-    key_file.write_text("sd_old\n")
-    serve(["key", "--rotate"], key_file=str(key_file))
+def test_keys_create_prints_the_key_alone_and_keeps_its_hash(serve, capsys, tmp_path):
+    path = str(tmp_path / "keys.json")
+    keys(serve, ["create", "claude-code"], key_store=path)
     out, err = capsys.readouterr()
-    new = key_file.read_text().strip()
-    assert out == new + "\n" and new.startswith("sd_") and new != "sd_old"
-    assert key_file.stat().st_mode & 0o777 == 0o600
-    assert "Restart the server to use it" in err
+    key = out.strip()
+    assert out == key + "\n" and KEY_PATTERN.fullmatch(key)
+    (stored,) = read_store(path)
+    assert stored.name == "claude-code" and key.startswith(f"siftdog_{stored.id}_")
+    assert key not in err
+    assert f"made key {stored.id} for claude-code, with the rules in [default]" in err
+
+
+def test_keys_create_names_the_agents_own_rules(serve, capsys, tmp_path):
+    policy = tmp_path / "policy.toml"
+    policy.write_text('[keys.reader]\nendpoints = ["extract"]\n')
+    path = str(tmp_path / "keys.json")
+    keys(serve, ["create", "reader"], key_store=path, policy_file=str(policy))
+    assert "with the rules in [keys.reader]" in capsys.readouterr().err
+
+
+def test_keys_create_print_toml_saves_nothing(serve, capsys, tmp_path):
+    path = tmp_path / "keys.json"
+    keys(serve, ["create", "docs-agent", "--print-toml"], key_store=str(path))
+    out = capsys.readouterr().out
+    assert not path.exists()
+    key = out.split("\n")[1].removeprefix("#   ")
+    policies = PolicySet.load([], policy=out)
+    assert policies.resolve(key).name == "docs-agent"
 
 
 @pytest.mark.parametrize(
-    ("settings", "error"),
+    ("argv", "settings", "error"),
     [
-        ({}, "KEY_FILE is not set"),
-        ({"key_file": "/nonexistent/api-key"}, "there's no key in /nonexistent/api-key yet"),
+        (["create", "claude-code"], {}, "KEY_STORE is not set"),
+        (["list"], {}, "KEY_STORE is not set"),
+        (["create", "Claude Code"], {"key_store": "keys.json"}, "can't name an agent"),
+        (["create", "api-key-1"], {"key_store": "keys.json"}, "reserved"),
+        (["revoke", "nobody"], {"key_store": "keys.json"}, "has no key for an agent or key ID"),
     ],
 )
-def test_key_without_a_key_explains_why(serve, capsys, settings, error):
+def test_keys_errors_are_clean(serve, capsys, tmp_path, monkeypatch, argv, settings, error):
+    monkeypatch.chdir(tmp_path)
     with pytest.raises(SystemExit) as exit_:
-        serve(["key"], **settings)
+        keys(serve, argv, **settings)
     assert exit_.value.code == 2
-    assert error in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert err.startswith("siftdog: ") and error in err and "Traceback" not in err
 
 
-def test_rotate_belongs_to_the_key_command(serve):
+def test_keys_create_refuses_a_second_key_for_an_agent(serve, capsys, tmp_path):
+    path = str(tmp_path / "keys.json")
+    keys(serve, ["create", "claude-code"], key_store=path)
+    with pytest.raises(SystemExit):
+        keys(serve, ["create", "claude-code"], key_store=path)
+    assert "Revoke it first" in capsys.readouterr().err
+
+
+def test_keys_create_refuses_a_name_whose_section_has_its_own_key(serve, capsys, tmp_path):
+    policy = tmp_path / "policy.toml"
+    policy.write_text('[keys.docs-agent]\nkey = "k-docs"\n')
+    with pytest.raises(SystemExit):
+        keys(
+            serve,
+            ["create", "docs-agent"],
+            key_store=str(tmp_path / "keys.json"),
+            policy_file=str(policy),
+        )
+    assert "already has a key of its own" in capsys.readouterr().err
+
+
+def test_keys_list_and_revoke(serve, capsys, tmp_path):
+    path = str(tmp_path / "keys.json")
+    _, a = create(path, "claude-code")
+    _, b = create(path, "ci-bot")
+    keys(serve, ["list"], key_store=path, api_keys=["k1"])
+    out, err = capsys.readouterr()
+    lines = out.splitlines()
+    assert lines[0].split() == ["AGENT", "KEY", "ID", "MADE", "(UTC)", "RULES"]
+    assert lines[1].split()[:2] == ["claude-code", a.id] and lines[1].endswith("[default]")
+    assert lines[2].split()[:2] == ["ci-bot", b.id]
+    assert "Also accepted, from outside KEY_STORE: 1 from API_KEYS." in err
+    keys(serve, ["revoke", "claude-code"], key_store=path)
+    assert f"revoked claude-code ({a.id})" in capsys.readouterr().err
+    assert [k.name for k in read_store(path)] == ["ci-bot"]
+
+
+def test_the_old_key_command_is_gone(serve):
     with pytest.raises(SystemExit) as exit_:
-        serve(["--rotate"])
-    assert exit_.value.code == 2
-    assert serve.calls == []
+        serve(["key"])
+    assert exit_.value.code == 2 and serve.calls == []
 
 
 @pytest.mark.parametrize("command", [[], ["mcp"]])

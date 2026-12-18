@@ -31,8 +31,10 @@ pull `ghcr.io/siftdog/siftdog:latest`. Releases up to 0.5.3 were published as
   results), endpoints, `include_answer`, crawl size or rate limits, over REST or MCP.
 - Making the server fetch private, loopback, link-local or other internal addresses (SSRF),
   including through redirects or DNS rebinding.
-- Calling the API or `/mcp` without a valid key when keys are configured, or the server
-  starting on a non-local address without keys (unless `ALLOW_NO_AUTH=true`).
+- Calling the API or `/mcp` without a valid key when keys are configured or `KEY_STORE` is set
+  (including after every key is revoked, or with the store missing or broken), or the server
+  answering on a non-local address without keys (unless `ALLOW_NO_AUTH=true`).
+- A revoked key still working more than a few seconds after `siftdog keys revoke`.
 - `/mcp` answering requests addressed to a host outside `MCP_ALLOWED_HOSTS`.
 - API keys appearing in any log, or search queries in the server's own log.
 - Audit records that are missing, wrong, or that a caller can forge or split (for example by

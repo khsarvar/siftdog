@@ -46,32 +46,36 @@ One file runs Siftdog and SearXNG. In an empty folder:
 ```bash
 curl -fsSLO https://github.com/siftdog/siftdog/releases/latest/download/compose.yml
 docker compose up -d --wait
-docker compose logs api       # the API key it made, and requests to try with it
+KEY=$(docker compose exec -T api siftdog keys create claude-code)
+claude mcp add --transport http siftdog http://localhost:8000/mcp --header "Authorization: Bearer $KEY"
 ```
 
-On its first start Siftdog makes an API key, keeps it in a Docker volume, and prints it with a
-search request and a `claude mcp add` command that already carry it. It also checks that
-SearXNG can search from your IP, and logs how to fix it if not. It never serves without a key.
+Each agent gets its own key: `siftdog keys create` names the agent, prints the key once, and
+keeps only its SHA-256 in a Docker volume. Until the first key exists, Siftdog refuses every
+request. On start it also checks that SearXNG can search from your IP, and logs how to fix it
+if not (`docker compose logs api`).
 
 Try a search, then ask for the address where cloud servers hand out their credentials, and read
 the audit record of both:
 
 ```bash
-KEY=$(docker compose exec -T api siftdog key)
 curl -s localhost:8000/search -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
   -d '{"query": "latest python release", "search_depth": "advanced"}'
 curl -s localhost:8000/extract -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
   -d '{"urls": ["http://169.254.169.254/latest/meta-data/"]}'    # refused: not a public address
-docker compose logs api | grep '"event"'   # one JSON line per request: key, query, pages, outcome
+docker compose logs api | grep '"event"'   # one JSON line per request, under "key": "claude-code"
 ```
 
 A prompt-injected agent would ask for that second address. Siftdog refuses private, loopback
 and link-local addresses, on every redirect too, and the audit log records the refusal.
 
-The key's rules are in the `POLICY` block of `compose.yml` (60 requests a minute to start
-with): edit them and run `docker compose up -d` to apply them. Your own keys and search API
-keys go in a `.env` file next to `compose.yml`; [`.env.example`](.env.example) lists every
-setting. OpenAPI docs are served at http://localhost:8000/docs.
+Rules are in the `POLICY` block of `compose.yml`: `[default]` for every agent (60 requests a
+minute to start with), and a `[keys.<name>]` section for an agent with its own. Edit them and
+run `docker compose up -d` to apply them. `docker compose exec api siftdog keys list` shows the
+agents with a key, and `siftdog keys revoke <agent>` stops one within a second, with no restart.
+Search API keys and other settings go in a `.env` file next to `compose.yml`;
+[`.env.example`](.env.example) lists every setting. OpenAPI docs are served at
+http://localhost:8000/docs.
 
 From a clone of this repository, `docker compose up` runs the same services with the policy in
 [`docker/policy.toml`](docker/policy.toml) (apply edits with `docker compose restart api`), and
@@ -80,13 +84,12 @@ From a clone of this repository, `docker compose up` runs the same services with
 ### Docker image only
 
 ```bash
-docker run --name siftdog -p 8000:8000 -v siftdog-data:/data ghcr.io/siftdog/siftdog
+docker run -d --name siftdog -p 8000:8000 -v siftdog-data:/data ghcr.io/siftdog/siftdog
+docker exec siftdog siftdog keys create my-agent     # prints the agent's key, once
 ```
 
-On its first start it makes an API key and prints it; `docker exec siftdog siftdog key` prints
-it again, and the volume keeps it for the next container. To use your own key instead, add
-`-e API_KEYS=<key>` (`openssl rand -hex 32` makes one). `/extract`, `/crawl` and `/map` work on
-their own. For `/search`, either point it at a SearXNG
+The volume keeps the keys' hashes for the next container. `/extract`, `/crawl` and `/map` work
+on their own. For `/search`, either point it at a SearXNG
 instance with the JSON format enabled (`-e SEARXNG_URL=http://your-searxng:8080`) or use a
 search API key (`-e SEARCH_PROVIDERS=brave -e BRAVE_API_KEY=...`). Images are published for
 `linux/amd64` and `linux/arm64`, tagged `latest` and by version (`0.6.0`, `0.6`).
@@ -99,13 +102,15 @@ SEARXNG_URL=http://your-searxng:8080 siftdog --port 8000
 ```
 
 This listens on `127.0.0.1`, so keys are optional. To serve other machines
-(`--host 0.0.0.0`), set `API_KEYS`, or set `KEY_FILE` to a path to have Siftdog make a key
-there: without a key the server refuses to listen beyond localhost. Configuration is read from environment variables or a `.env` file (see
+(`--host 0.0.0.0`), set `KEY_STORE` (for example `KEY_STORE=~/.siftdog/keys.json` in `.env`) and
+make a key for each agent with `siftdog keys create <agent-name>`: without a key the server
+refuses to listen beyond localhost. Configuration is read from environment variables or a `.env` file (see
 [Configuration](#configuration)).
 
 ## Give each agent its own rules
 
-A policy file gives each agent its own key and limits, and the audit log records what it did:
+A policy gives each agent its own rules, `siftdog keys create docs-agent` makes that agent's
+key, and the audit log records what it did:
 
 ```toml
 # policy.toml  (POLICY_FILE=policy.toml)
@@ -113,7 +118,6 @@ A policy file gives each agent its own key and limits, and the audit log records
 blocked_domains = ["internal.example.com"]
 
 [keys.docs-agent]
-key = "replace-with-a-long-random-key"
 allowed_domains = ["docs.python.org", "github.com"]
 endpoints = ["search", "extract"]
 requests_per_minute = 30
@@ -144,7 +148,7 @@ Siftdog is also an [MCP](https://modelcontextprotocol.io) server with four read-
 
 ```bash
 claude mcp add --transport http siftdog http://localhost:8000/mcp \
-  --header "Authorization: Bearer <key>"      # omit it for a local siftdog without API_KEYS
+  --header "Authorization: Bearer <key>"      # omit it for a local siftdog that needs no key
 ```
 
 Tool calls get the policy of the key that opened the connection, and appear in the audit log.
@@ -351,23 +355,30 @@ blocked, or enable more engines in SearXNG's settings (the `searxng-settings` bl
 `compose.yml`, or `docker/searxng/settings.yml` in a clone).
 
 ### Is it safe to expose Siftdog on a public server?
-It never serves there without a key: beyond localhost it needs `API_KEYS` (or keys in a
-[policy](#per-key-policy)), and the Docker image makes one on first start when none is set, so
-only clients that have a key can call it. `/extract` and `/crawl` fetch caller-supplied URLs, so Siftdog refuses private,
+It never serves there without a key: beyond localhost it needs a key per agent
+(`siftdog keys create`, or keys in `API_KEYS` or a [policy](#per-key-policy)), and the Docker
+image refuses every request until one exists. Keys are kept only as SHA-256 hashes and never
+appear in the server's log. `/extract` and `/crawl` fetch caller-supplied URLs, so Siftdog refuses private,
 loopback and link-local addresses, checked on every redirect and at connect time against the
 exact address used, which also stops DNS rebinding.
 
 ### Why does it say "refusing to listen ... without API keys"?
 Since 0.5, Siftdog fails closed: with no keys configured, anyone who could reach the port could
 use your server, so it only starts without keys on `127.0.0.1` (the default for `siftdog`) or
-over stdio (`siftdog mcp`). Elsewhere, set `API_KEYS` (`openssl rand -hex 32` makes a key;
-clients send it as `Authorization: Bearer <key>`), or set `KEY_FILE` to a path and Siftdog
-makes a key there on first start instead of refusing. Since 0.6 the Docker image sets
-`KEY_FILE=/data/api-key`, so Docker doesn't refuse; `siftdog key` prints the key, and
-`siftdog key --rotate` replaces it (restart to apply). That key keeps working alongside any you
-add to `API_KEYS` later; to retire it, delete the file
-(`docker compose exec api rm /data/api-key`) and restart. If a proxy in front of Siftdog already authenticates every
-request, `ALLOW_NO_AUTH=true` lets it start without keys.
+over stdio (`siftdog mcp`). Elsewhere, set `KEY_STORE` to a file path and make a key for each
+agent with `siftdog keys create <agent-name>`; clients send theirs as
+`Authorization: Bearer <key>`. With `KEY_STORE` set the server starts before any key exists and
+refuses every request until one does. The Docker image sets `KEY_STORE=/data/keys.json`, so
+Docker never refuses to start. Keys you make yourself still work in `API_KEYS`. If a proxy in
+front of Siftdog already authenticates every request, `ALLOW_NO_AUTH=true` lets it start without
+keys.
+
+### How do I replace or revoke a key?
+`siftdog keys revoke <agent>` (Docker Compose: `docker compose exec api siftdog keys revoke
+<agent>`), then `siftdog keys create <agent>` for a new one; a running server applies both
+within a second. A key is shown only by the command that made it, since Siftdog keeps only its
+hash: if you lose it, revoke it and make another. `siftdog keys list` shows each agent's key ID
+and when it was made.
 
 ### Can I run it without Docker?
 Yes: `pip install siftdog`, then run `siftdog` with `SEARXNG_URL` pointing at any SearXNG
@@ -424,22 +435,20 @@ The server refuses to start if a listed backend has no key. At startup it sends 
 fixed test query and logs whether search works; keyed backends aren't checked, since each check
 would use your quota. Image search (`include_images`)
 uses SearXNG or Tavily; the other backends return no images. The server's own log never
-contains your keys or queries (a key Siftdog makes is printed once, on the start that made it); search queries go only to the [audit log](#audit-log), and
+contains your keys or queries; search queries go only to the [audit log](#audit-log), and
 `AUDIT_LOG_QUERIES=false` leaves them out of it too.
 
 ## Per-key policy
 
-Set `POLICY_FILE` to a TOML file, or `POLICY` to the same TOML inline, to give each API key
-its own rules. A key can be limited to
-certain domains and endpoints, refused `include_answer`, capped on crawl size, and rate limited.
-See [`policy.example.toml`](policy.example.toml):
+Set `POLICY_FILE` to a TOML file, or `POLICY` to the same TOML inline, to give each agent its
+own rules. An agent can be limited to certain domains and endpoints, refused `include_answer`,
+capped on crawl size, and rate limited. See [`policy.example.toml`](policy.example.toml):
 
 ```toml
-[default]                          # API_KEYS and KEY_FILE keys, and everyone when auth is off
+[default]                          # agents without a section, API_KEYS, anyone if no key is needed
 blocked_domains = ["internal.example.com"]
 
-[keys.docs-agent]
-key = "replace-with-a-long-random-key"   # or key_sha256
+[keys.docs-agent]                  # for the key `siftdog keys create docs-agent` makes
 allowed_domains = ["docs.python.org", "github.com"]
 endpoints = ["search", "extract"]
 requests_per_minute = 30
@@ -453,9 +462,15 @@ daily_requests = 2000
   `Retry-After` (rate limit), and `/extract` lists blocked URLs in `failed_results`. MCP tool
   calls get the same rules for the key that opened the connection; `siftdog mcp` over stdio
   uses `[default]`.
-- Errors name the key (`docs-agent`), never the key itself. Rate limits are counted in memory
-  per server process and reset on restart.
-- An invalid policy file stops the server at startup.
+- **Keys**: `siftdog keys create <name>` makes a key for agent `<name>`, which gets the
+  `[keys.<name>]` rules, or `[default]`. To keep keys in the policy instead (GitOps, several
+  replicas), a section can hold `key_sha256 = "<hex sha256 of the key>"`:
+  `siftdog keys create <name> --print-toml` prints such a section with a new key. Keys in
+  `API_KEYS` get `[default]` and are named `api-key-1`, `api-key-2`, ...
+- Errors name the agent (`docs-agent`), never the key. Rate limits are counted per agent, in
+  memory per server process, and reset on restart.
+- Keys made or revoked with `siftdog keys` apply within a second; policy edits apply on restart.
+  An invalid policy file stops the server at startup.
 
 With Docker, mount the file and set the variable, e.g. `-v ./policy.toml:/policy.toml:ro -e
 POLICY_FILE=/policy.toml`. The single-file `compose.yml` keeps the policy inline in `POLICY`:
@@ -479,9 +494,9 @@ is on by default and writes to stdout; set `AUDIT_LOG` to a file path to write t
  "outcome": "ok", "status": 200, "duration_ms": 412}
 ```
 
-- `key` is the key's name from the [policy file](#per-key-policy) (`api-key-1`, ... for
-  `API_KEYS`, `key-file` for the key in `KEY_FILE`, `anonymous` with auth off), never the key
-  itself.
+- `key` is the agent's name: `claude-code` for the key `siftdog keys create claude-code` made,
+  the section's name for a key in the [policy](#per-key-policy), `api-key-1`, ... for
+  `API_KEYS`, `anonymous` when no key is needed. Never the key itself.
 - `results` lists each page handed back, with `sha256`: the SHA-256 (hex, of the UTF-8 text)
   of exactly the text returned for it. That is `raw_content` for `/extract` and `/crawl`, and
   `content` for `/search`, plus `raw_sha256` for `raw_content` when the request asked for it.
@@ -501,10 +516,9 @@ is on by default and writes to stdout; set `AUDIT_LOG` to a file path to write t
 - `siftdog mcp` (stdio) writes stdout records to stderr instead, since stdout carries the MCP
   protocol.
 
-The server's own log never contains queries or your keys; a key Siftdog makes for you
-(`KEY_FILE`) is printed once, on the start that made it, so check where that output goes, or
-replace it with `siftdog key --rotate`. The audit log has queries (unless
-`AUDIT_LOG_QUERIES=false`) and key names, never the keys themselves.
+The server's own log never contains queries or keys: a key appears only in the output of the
+`siftdog keys create` that made it, and Siftdog keeps only its SHA-256. The audit log has
+queries (unless `AUDIT_LOG_QUERIES=false`) and agent names, never keys.
 
 ## Hidden-content cleaning
 
@@ -537,7 +551,7 @@ still treat fetched text as untrusted data, not instructions.
 
 ## Configuration
 
-Environment variables (see `.env.example`): `API_KEYS`, `KEY_FILE`, `ALLOW_NO_AUTH`,
+Environment variables (see `.env.example`): `KEY_STORE`, `API_KEYS`, `ALLOW_NO_AUTH`,
 `POLICY_FILE`, `POLICY`, `AUDIT_LOG`, `AUDIT_LOG_QUERIES`, `SEARCH_PROVIDERS`, `SEARXNG_URL`, `BRAVE_API_KEY`, `EXA_API_KEY`,
 `PARALLEL_API_KEY`, `TAVILY_API_KEY`, `SANITIZE_CONTENT`, `ANSWER_ENABLED`,
 `ANSWER_MODEL`, `ANSWER_EFFORT`, `FETCH_TIMEOUT`, `FETCH_CONCURRENCY`, `FETCH_MAX_BYTES`,
@@ -548,8 +562,8 @@ example `search.example.com,search.example.com:*`. Requests addressed to any oth
 `421`, which protects a local server from DNS-rebinding attacks by web pages.
 
 **Security:** without API keys, the server refuses to listen beyond localhost, or with
-`KEY_FILE` set makes a key there and serves with it (`ALLOW_NO_AUTH=true` overrides this, for
-when a proxy in front authenticates every request).
+`KEY_STORE` set starts and refuses every request until a key is made (`ALLOW_NO_AUTH=true`
+overrides both, for when a proxy in front authenticates every request).
 `/extract` and `/crawl` make the server fetch caller-supplied URLs. Requests to
 private, loopback and link-local addresses are blocked (including via redirects) unless
 `ALLOW_PRIVATE_NETWORKS=true`. The check runs at connect time against the exact address being

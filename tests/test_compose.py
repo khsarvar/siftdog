@@ -29,9 +29,18 @@ def test_single_file_carries_the_same_policy_as_the_checkout():
 
 def test_single_file_policy_has_no_keys_of_its_own():
     """A key written in a published file would be the same, publicly known key on every
-    install: with no keys, the server makes its own."""
+    install: keys are made with `siftdog keys create`."""
     inline = load(SINGLE)["services"]["api"]["environment"]["POLICY"]
-    assert not PolicySet.load([], policy=inline).auth_required
+    assert not PolicySet.load([], policy=inline).has_keys
+
+
+def test_keys_are_kept_in_a_volume_so_a_new_container_keeps_them():
+    """Without KEY_STORE the server would refuse to start (it listens on 0.0.0.0 with no keys);
+    without the volume, recreating the container would lose every key."""
+    api = load(SINGLE)["services"]["api"]
+    assert api["environment"]["KEY_STORE"] == "/data/keys.json"
+    assert "siftdog-data:/data # holds KEY_STORE" in SINGLE.read_text()
+    assert "ENV KEY_STORE=/data/keys.json\n" in (ROOT / "Dockerfile").read_text()
 
 
 def test_single_file_carries_the_checkouts_searxng_settings():

@@ -10,10 +10,11 @@ import uvicorn
 from uvicorn.config import LOGGING_CONFIG
 
 from . import __version__
+from . import keys as keystore
 from .app import create_app, service_context
 from .audit import AuditLog
 from .config import Settings, get_settings
-from .keyfile import KeyFileError, create_key, fingerprint, read_key, replace_key
+from .keys import KeyStoreError
 from .mcp_server import build_mcp
 from .policy import PolicyError, PolicySet
 from .search_check import without_userinfo
@@ -24,13 +25,12 @@ NO_KEYS = """\
 siftdog: refusing to listen on {address} without API keys: anyone who can reach that address
 could use this server to search and fetch pages.
 
-Give it a key, or let it make one:
-  make one:        KEY_FILE=~/.siftdog/api-key siftdog --host {host} --port {port}
-  your own:        API_KEYS=<key> siftdog --host {host} --port {port}
-                   (make a key with: openssl rand -hex 32; comma-separate several)
-  docker run:      docker run -e API_KEYS=<key> -p 8000:8000 ghcr.io/siftdog/siftdog
-  docker compose:  add API_KEYS=<key> to the .env file next to the compose file
-Keys can also go in POLICY_FILE. Clients send one as "Authorization: Bearer <key>".
+Make a key for each agent that will use it, then start the server again:
+  export KEY_STORE=~/.siftdog/keys.json   (or put KEY_STORE=... in .env)
+  siftdog keys create <agent-name>        (prints the key: give it to that agent)
+  siftdog --host {host} --port {port}
+Clients send their key as "Authorization: Bearer <key>". Keys can also go in the policy
+(`siftdog keys create <agent-name> --print-toml` writes the section) or in API_KEYS.
 
 To serve only this machine, listen on localhost instead: siftdog --host 127.0.0.1
 If a proxy in front of Siftdog already authenticates every request, set ALLOW_NO_AUTH=true."""
@@ -52,13 +52,14 @@ def is_loopback(host: str) -> bool:
 
 def would_serve_open(host: str, settings: Settings, policies: PolicySet) -> bool:
     """Without keys, anyone who can reach the port could use the server (and the operator's
-    search API keys), so listening beyond this machine needs keys, or ALLOW_NO_AUTH when
-    something in front already authenticates."""
+    search API keys), so listening beyond this machine needs keys, a KEY_STORE to make them in
+    (until then every request is refused), or ALLOW_NO_AUTH when something in front already
+    authenticates."""
     return not (policies.auth_required or settings.allow_no_auth or is_loopback(host))
 
 
 def open_bind_error(host: str, port: int, settings: Settings, policies: PolicySet) -> str | None:
-    """Fail closed (see `would_serve_open`). `main` makes a key in KEY_FILE first, if set."""
+    """Fail closed (see `would_serve_open`)."""
     if not would_serve_open(host, settings, policies):
         return None
     address = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
@@ -98,8 +99,7 @@ def configure_logging() -> None:
 class LeaveOutQueryStrings(logging.Filter):
     """Cut the query string from the request paths uvicorn logs: HTTP access lines, and
     WebSocket handshakes on its error log. MCP clients that can't set headers send their key as
-    `?api_key=`, and the server's own log must hold neither keys nor queries (the one key it
-    shows is one Siftdog made, once: see keyfile.py)."""
+    `?api_key=`, and the server's own log must hold neither keys nor queries."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         if isinstance(record.args, tuple):
@@ -148,7 +148,8 @@ def log_audit_destination(settings: Settings) -> None:
 
 
 WILDCARD_HOSTS = frozenset({"0.0.0.0", "::", "[::]", ""})
-SHOW_KEY = "`siftdog key` (Docker Compose: `docker compose exec api siftdog key`)"
+MAKE_KEY = "siftdog keys create <agent-name>"
+MAKE_KEY_IN_COMPOSE = f"docker compose exec api {MAKE_KEY}"
 TRY_QUERY = "latest python release"
 
 
@@ -161,20 +162,32 @@ def display_host(host: str) -> str:
 
 
 def describe_keys(host: str, settings: Settings, policies: PolicySet) -> str:
-    counts = policies.key_counts()
-    if not counts:
+    if not policies.has_keys:
+        if policies.auth_required:
+            return (
+                "none yet, so every request is refused. Make one for each agent that will use "
+                f"it:\n  {MAKE_KEY}\n  (Docker Compose: {MAKE_KEY_IN_COMPOSE})"
+            )
         if is_loopback(host):
             return "none needed: only this machine can reach the server"
         return "none, and ALLOW_NO_AUTH=true: anyone who can reach the server can use it"
     parts = []
-    for source, n in counts.items():
-        if source == "KEY_FILE":
-            parts.append(f"1 from KEY_FILE ({fingerprint(read_key(settings.key_file) or '')})")
+    for source, n in policies.key_counts().items():
+        if source == "KEY_STORE":
+            agents = ", ".join(first_names(policies.stored_names))
+            parts.append(f"{n} in KEY_STORE {settings.key_store} ({agents})")
         elif source == "POLICY_FILE":
             parts.append(f"{n} from POLICY_FILE {settings.policy_file}")
         else:
             parts.append(f"{n} from {source}")
-    return ", ".join(parts)
+    line = ", ".join(parts)
+    if settings.key_store:
+        line += "; keys made or revoked apply without a restart"
+    return line
+
+
+def first_names(names: list[str], most: int = 5) -> list[str]:
+    return names if len(names) <= most else [*names[:most], f"{len(names) - most} more"]
 
 
 def describe_search(settings: Settings) -> str:
@@ -198,73 +211,168 @@ def describe_audit(settings: Settings) -> str:
     return f"{audit.destination}, one JSON line per request{queries}"
 
 
-def startup_message(
-    host: str, port: int, settings: Settings, policies: PolicySet, new_key: str | None = None
-) -> str:
+def startup_message(host: str, port: int, settings: Settings, policies: PolicySet) -> str:
     """What the server prints when it starts: where it is, its keys, search and audit log,
-    and, when there's a key to show (just made) or none is needed, requests to try."""
+    and, when no key is needed, requests to try. It never shows a key."""
     url = f"http://{display_host(host)}:{port}"
-    lines = ["", f"Siftdog {__version__} on {url} (API docs: {url}/docs)"]
-    if new_key:
-        lines += [
-            f"API key, made on this first start and saved in {settings.key_file}:",
-            f"  {new_key}",
-            f"  Show it again with {SHOW_KEY}.",
-        ]
-    else:
-        lines.append(f"API keys: {describe_keys(host, settings, policies)}")
-        if "KEY_FILE" in policies.key_counts():
-            lines.append(f"  Show the key from KEY_FILE with {SHOW_KEY}.")
-    lines += [f"Search: {describe_search(settings)}", f"Audit log: {describe_audit(settings)}"]
-    if new_key or (not policies.auth_required and is_loopback(host)):
-        bearer = f' \\\n    -H "Authorization: Bearer {new_key}"' if new_key else ""
-        header = f' \\\n    --header "Authorization: Bearer {new_key}"' if new_key else ""
+    lines = [
+        "",
+        f"Siftdog {__version__} on {url} (API docs: {url}/docs)",
+        f"API keys: {describe_keys(host, settings, policies)}",
+        f"Search: {describe_search(settings)}",
+        f"Audit log: {describe_audit(settings)}",
+    ]
+    if not policies.auth_required and is_loopback(host):
         lines += [
             "",
             "Try a search:",
-            f'  curl {url}/search -H "Content-Type: application/json"{bearer} \\',
+            f'  curl {url}/search -H "Content-Type: application/json" \\',
             f'    -d \'{{"query": "{TRY_QUERY}"}}\'',
             "Add it to Claude Code:",
-            f"  claude mcp add --transport http siftdog {url}/mcp{header}",
+            f"  claude mcp add --transport http siftdog {url}/mcp",
         ]
     return "\n".join([*lines, ""])
 
 
-def print_key(settings: Settings, rotate: bool) -> None:
-    """`siftdog key`: the key in KEY_FILE on stdout, alone, so `KEY=$(siftdog key)` works."""
-    path = settings.key_file
-    if not path:
-        fail(
-            "siftdog: KEY_FILE is not set, so there's no key file. Keys come from API_KEYS or "
-            "POLICY_FILE."
-        )
+def run_keys(argv: list[str]) -> None:
+    """`siftdog keys create|list|revoke`: the keys in KEY_STORE, one per agent."""
+    parser = argparse.ArgumentParser(
+        prog="siftdog keys",
+        description="Make, list and revoke API keys in KEY_STORE, one per agent. A running "
+        "server applies changes within a second, without a restart.",
+    )
+    actions = parser.add_subparsers(dest="action", required=True, metavar="{create,list,revoke}")
+    create = actions.add_parser(
+        "create",
+        help="make a key for an agent and print it; it's shown only this once",
+        description="Make a key for an agent and print it alone on stdout, so "
+        "`KEY=$(siftdog keys create claude-code)` works. Only its SHA-256 is kept, so it's "
+        "shown only this once.",
+    )
+    create.add_argument(
+        "name",
+        help="the agent that will use the key, e.g. claude-code: its name in the audit log, "
+        "and the [keys.<name>] section of the policy whose rules it gets",
+    )
+    create.add_argument(
+        "--print-toml",
+        action="store_true",
+        help="save nothing: print the key and a [keys.<name>] section with its SHA-256, to keep "
+        "the key in the policy instead",
+    )
+    actions.add_parser("list", help="the agents with a key, and when it was made")
+    revoke = actions.add_parser("revoke", help="stop accepting an agent's key")
+    revoke.add_argument("agent", help="the agent's name, or the key's ID from `keys list`")
+    args = parser.parse_args(argv)
+    settings = get_settings()
     try:
-        key = replace_key(path) if rotate else read_key(path)
-    except KeyFileError as e:
+        policies = PolicySet.from_settings(settings)
+        if args.action == "create" and args.print_toml:
+            print_toml_key(args.name, policies)
+        elif args.action == "create":
+            create_key(args.name, settings, policies)
+        elif args.action == "list":
+            list_keys(settings, policies)
+        else:
+            revoke_key(args.agent, settings, policies)
+    except (PolicyError, KeyStoreError) as e:
         fail(f"siftdog: {e}")
-    if key is None:
+
+
+def store_path(settings: Settings) -> str:
+    if not settings.key_store:
         fail(
-            f"siftdog: there's no key in {path} yet. The server makes one on its first start "
-            "when no other keys are set; `siftdog key --rotate` makes one now."
+            "siftdog: KEY_STORE is not set, so there's nowhere to keep keys. Set it to a file "
+            "path, for example KEY_STORE=~/.siftdog/keys.json (in the environment or .env), or "
+            "use `siftdog keys create <agent-name> --print-toml` to keep the key in the policy."
         )
-    print(key)
-    if rotate:
-        print(
-            f"siftdog: new key saved in {path}. Restart the server to use it (Docker Compose: "
-            "docker compose restart api); until then the old key still works.",
-            file=sys.stderr,
+    return settings.key_store
+
+
+def rules_for(name: str, policies: PolicySet) -> str:
+    return f"[keys.{name}]" if name in policies.rules else "[default]"
+
+
+def check_new_name(name: str, policies: PolicySet) -> None:
+    keystore.check_name(name)
+    if any(entry.policy.name == name for entry in policies.entries):
+        raise KeyStoreError(
+            f"[keys.{name}] in the policy already has a key of its own: pick another name, or "
+            "remove that key from the policy first"
         )
+
+
+def create_key(name: str, settings: Settings, policies: PolicySet) -> None:
+    check_new_name(name, policies)
+    key, stored = keystore.create(store_path(settings), name)
+    print(key)  # alone on stdout, so `KEY=$(siftdog keys create <agent-name>)` works
+    print(
+        f"siftdog: made key {stored.id} for {name}, with the rules in "
+        f"{rules_for(name, policies)}. Only its SHA-256 is kept, so this is the one time it's "
+        "shown. A running server accepts it within a second.",
+        file=sys.stderr,
+    )
+
+
+def print_toml_key(name: str, policies: PolicySet) -> None:
+    check_new_name(name, policies)
+    key, _ = keystore.new_key()
+    print(
+        f"# The key for {name}, saved nowhere: give it to that agent, then delete this line.\n"
+        f"#   {key}\n"
+        f"[keys.{name}]\n"
+        f'key_sha256 = "{keystore.digest(key)}"'
+    )
+
+
+def list_keys(settings: Settings, policies: PolicySet) -> None:
+    path = store_path(settings)
+    stored = keystore.read_store(path)
+    if stored:
+        width = max(len("AGENT"), *(len(k.name) for k in stored))
+        print(f"{'AGENT':<{width}}  {'KEY ID':<8}  {'MADE (UTC)':<19}  RULES")
+        for k in stored:
+            made = k.created.replace("T", " ").removesuffix("Z")
+            print(f"{k.name:<{width}}  {k.id:<8}  {made:<19}  {rules_for(k.name, policies)}")
+    else:
+        print(f"No keys in KEY_STORE {path} yet. Make one: {MAKE_KEY}", file=sys.stderr)
+    others = [
+        f"{n} from {source}" for source, n in policies.key_counts().items() if source != "KEY_STORE"
+    ]
+    if others:
+        print(f"Also accepted, from outside KEY_STORE: {', '.join(others)}.", file=sys.stderr)
+
+
+def revoke_key(agent: str, settings: Settings, policies: PolicySet) -> None:
+    gone = keystore.revoke(store_path(settings), agent)
+    if not gone:
+        hint = (
+            "That agent's key is in the policy: remove it there."
+            if any(entry.policy.name == agent for entry in policies.entries)
+            else "See `siftdog keys list`."
+        )
+        fail(f"siftdog: KEY_STORE has no key for an agent or key ID {agent!r}. {hint}")
+    revoked = ", ".join(f"{k.name} ({k.id})" for k in gone)
+    print(
+        f"siftdog: revoked {revoked}. A running server refuses it within a second.", file=sys.stderr
+    )
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Run the Siftdog API server.")
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["keys"]:
+        run_keys(argv[1:])
+        return
+    parser = argparse.ArgumentParser(
+        description="Run the Siftdog API server.",
+        epilog="`siftdog keys create <agent-name>` makes an API key: see `siftdog keys --help`.",
+    )
     parser.add_argument(
         "command",
         nargs="?",
-        choices=["serve", "mcp", "key"],
+        choices=["serve", "mcp"],
         default="serve",
-        help="'serve' (default) runs the HTTP API with MCP at /mcp; 'mcp' serves MCP over "
-        "stdio; 'key' prints the API key in KEY_FILE.",
+        help="'serve' (default) runs the HTTP API with MCP at /mcp; 'mcp' serves MCP over stdio.",
     )
     parser.add_argument(
         "--host",
@@ -272,19 +380,9 @@ def main(argv: list[str] | None = None) -> None:
         help="Address to listen on (default 127.0.0.1). Any other address needs an API key.",
     )
     parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument(
-        "--rotate",
-        action="store_true",
-        help="With 'key': replace the key in KEY_FILE with a new one, and print it.",
-    )
     args = parser.parse_args(argv)
-    if args.rotate and args.command != "key":
-        parser.error("--rotate goes with the 'key' command")
     configure_logging()
     settings = get_settings()
-    if args.command == "key":
-        print_key(settings, rotate=args.rotate)
-        return
     try:
         policies = PolicySet.from_settings(settings)
     except PolicyError as e:
@@ -292,17 +390,9 @@ def main(argv: list[str] | None = None) -> None:
     if args.command == "mcp":
         run_mcp_stdio(settings, policies)
         return
-    new_key = None
-    if settings.key_file and would_serve_open(args.host, settings, policies):
-        # Rather than refuse to start, make a key: it still never serves without one.
-        try:
-            new_key = create_key(settings.key_file)
-            policies = PolicySet.from_settings(settings)
-        except (KeyFileError, PolicyError) as e:
-            fail(f"siftdog: {e}")
     if problem := open_bind_error(args.host, args.port, settings, policies):
         fail(problem)
-    print(startup_message(args.host, args.port, settings, policies, new_key), file=sys.stderr)
+    print(startup_message(args.host, args.port, settings, policies), file=sys.stderr)
     if not policies.auth_required and not is_loopback(args.host):
         log.warning(
             "API keys: none, and ALLOW_NO_AUTH=true: anyone who can reach %s can use it",

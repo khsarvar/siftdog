@@ -23,10 +23,11 @@ class Settings(BaseSettings):
     policy_file: str = ""
     # The same TOML given inline, for a single-file Docker Compose setup. Set one or the other.
     policy: str = ""
-    # File holding one more API key, named "key-file" in the audit log. When the server would
-    # otherwise refuse to start (no keys, listening beyond localhost), it writes a new key here
-    # instead. The Docker image sets it to /data/api-key.
-    key_file: str = ""
+    # JSON file of the keys `siftdog keys create <agent-name>` makes, one per agent, kept as
+    # SHA-256 hashes (see keys.py). Read again when it changes. When set, the server requires a
+    # key even with none made yet ("locked") rather than refusing to start. The Docker image
+    # sets it to /data/keys.json.
+    key_store: str = ""
     # Audit log of every operation (JSON lines): "-" (stdout, the default), "stderr", a file
     # path, or "off".
     audit_log: str = "-"

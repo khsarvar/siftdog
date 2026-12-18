@@ -2,6 +2,7 @@
 endpoint over REST and MCP."""
 
 import hashlib
+import os
 from datetime import date
 from pathlib import Path
 
@@ -14,8 +15,9 @@ from mcp.client import Client
 from siftdog.app import create_app
 from siftdog.config import Settings
 from siftdog.fetch import BLOCKED, Fetcher
+from siftdog.keys import create, revoke
 from siftdog.mcp_server import build_mcp
-from siftdog.policy import Policy, PolicyError, PolicySet, RateLimiter
+from siftdog.policy import ENDPOINTS, Policy, PolicyError, PolicySet, RateLimiter
 from siftdog.search import SearchService
 
 POLICY = """
@@ -72,12 +74,12 @@ def test_shipped_policy_files_load(name):
 
 
 def test_compose_policy_has_no_keys_of_its_own():
-    """docker compose must fail closed until the operator sets API_KEYS: a key written in the
-    repository's policy file would be the same, publicly known key on every install."""
+    """A key written in the repository's policy file would be the same, publicly known key on
+    every install: keys come from `siftdog keys create`."""
     path = ROOT / "docker/policy.toml"
     if not path.exists():
         pytest.skip("docker/policy.toml isn't in this checkout")
-    assert not PolicySet.load([], str(path)).auth_required
+    assert not PolicySet.load([], str(path)).has_keys
 
 
 def test_policy_can_be_given_inline():
@@ -100,28 +102,112 @@ def test_invalid_inline_policy_fails_loudly(kwargs, error):
         PolicySet.load([], **kwargs)
 
 
-def test_key_file_key_gets_the_default_policy(tmp_path):
-    key_file = tmp_path / "api-key"
-    key_file.write_text("sd_from-file\n")
-    policies = PolicySet.load(["k1"], policy_file(tmp_path), key_file=str(key_file))
-    policy = policies.resolve("sd_from-file")
-    assert policy.name == "key-file" and policy.blocked_domains == ("other.org",)
-    assert policies.key_counts() == {"API_KEYS": 1, "KEY_FILE": 1, "POLICY_FILE": 2}
+# KEY_STORE: keys made with `siftdog keys create`, applied without a restart
 
 
-def test_missing_key_file_adds_no_key(tmp_path):
-    assert not PolicySet.load([], key_file=str(tmp_path / "api-key")).auth_required
+def store(tmp_path) -> str:
+    return str(tmp_path / "keys.json")
 
 
-@pytest.mark.parametrize(
-    ("content", "error"),
-    [("", "is empty"), ("two keys\n", "one key"), ("k1\n", "more than once")],
-)
-def test_bad_key_files_fail_loudly(tmp_path, content, error):
-    key_file = tmp_path / "api-key"
-    key_file.write_text(content)
-    with pytest.raises(PolicyError, match=error):
-        PolicySet.load(["k1"], key_file=str(key_file))
+def live(policies: PolicySet) -> PolicySet:
+    """Check KEY_STORE for changes on every request, not once a second."""
+    policies.reload_every = 0
+    return policies
+
+
+def test_store_keys_get_their_agents_rules_or_default(tmp_path):
+    path = store(tmp_path)
+    docs_key, _ = create(path, "docs-only")  # its section also holds a key of its own
+    other_key, _ = create(path, "other-agent")
+    text = POLICY + '\n[keys.reader]\nendpoints = ["extract"]\n'
+    reader_key, _ = create(path, "reader")
+    policies = PolicySet.load(["k1"], policy_file(tmp_path, text), key_store=path)
+    assert policies.resolve(docs_key).allowed_domains == ("docs.example.com",)
+    reader = policies.resolve(reader_key)
+    assert reader.name == "reader" and reader.endpoints == {"extract"}
+    assert reader.blocked_domains == ("other.org",)  # inherited from [default]
+    other = policies.resolve(other_key)
+    assert other.name == "other-agent" and other.endpoints == ENDPOINTS
+    assert policies.key_counts() == {"API_KEYS": 1, "POLICY_FILE": 2, "KEY_STORE": 3}
+    assert policies.stored_names == ["docs-only", "other-agent", "reader"]
+
+
+def test_a_section_without_a_key_is_rules_only(tmp_path):
+    text = '[keys.reader]\nendpoints = ["extract"]\n'
+    policies = PolicySet.load([], policy_file(tmp_path, text))
+    assert not policies.has_keys and not policies.auth_required
+    assert policies.rules["reader"].endpoints == {"extract"}
+
+
+def test_a_key_store_without_keys_refuses_everyone(tmp_path):
+    policies = PolicySet.load([], key_store=store(tmp_path))
+    assert policies.auth_required and not policies.has_keys
+    assert policies.resolve(None) is None and policies.resolve("anything") is None
+
+
+def test_keys_made_and_revoked_apply_without_a_restart(tmp_path):
+    path = store(tmp_path)
+    policies = live(PolicySet.load([], key_store=path))
+    key, stored = create(path, "claude-code")
+    assert policies.resolve(key).name == "claude-code"
+    revoke(path, stored.id)
+    assert policies.resolve(key) is None
+
+
+def test_losing_every_key_never_lets_everyone_in(tmp_path):
+    """Revoking every key, or losing the store, must refuse everyone: an empty store never
+    means "no key needed"."""
+    path = store(tmp_path)
+    key, _ = create(path, "claude-code")
+    policies = live(PolicySet.load([], key_store=path))
+    revoke(path, "claude-code")
+    assert policies.resolve(None) is None and policies.resolve(key) is None
+    os.remove(path)
+    assert policies.resolve(None) is None
+
+
+def test_store_is_checked_at_most_once_a_second(tmp_path):
+    path = store(tmp_path)
+    now = [100.0]
+    policies = PolicySet.load([], key_store=path)
+    policies.clock, policies._checked = (lambda: now[0]), now[0]
+    key, _ = create(path, "claude-code")
+    assert policies.resolve(key) is None  # not looked at again yet
+    now[0] += 1
+    assert policies.resolve(key).name == "claude-code"
+
+
+def test_a_broken_store_keeps_the_keys_read_before(tmp_path, caplog):
+    path = store(tmp_path)
+    key, _ = create(path, "claude-code")
+    policies = live(PolicySet.load([], key_store=path))
+    Path(path).write_text("{ broken")
+    assert policies.resolve(key).name == "claude-code"
+    assert "is not valid JSON" in caplog.text
+    assert "still using the keys read before" in caplog.text
+
+
+def test_a_broken_store_at_startup_is_an_error(tmp_path):
+    Path(store(tmp_path)).write_text("{ broken")
+    with pytest.raises(PolicyError, match="KEY_STORE .* is not valid JSON"):
+        PolicySet.load([], key_store=store(tmp_path))
+
+
+def test_allow_no_auth_serves_without_keys_until_one_is_made(tmp_path):
+    path = store(tmp_path)
+    policies = live(PolicySet.load([], key_store=path, allow_no_auth=True))
+    assert policies.resolve(None).name == "anonymous"
+    key, _ = create(path, "claude-code")
+    assert policies.resolve(None) is None and policies.resolve(key).name == "claude-code"
+    revoke(path, "claude-code")
+    assert policies.resolve(None) is None  # once keys are required, they stay required
+
+
+def test_made_up_keys_in_the_store_format_are_refused(tmp_path):
+    path = store(tmp_path)
+    key, _ = create(path, "claude-code")
+    policies = PolicySet.load([], key_store=path)
+    assert policies.resolve(key[:-1] + ("a" if key[-1] != "a" else "b")) is None
 
 
 def test_key_sections_inherit_default_and_api_keys_get_default(tmp_path):
@@ -149,7 +235,8 @@ def test_no_keys_means_anonymous_default_policy(tmp_path):
         ("[keys.a]\nkey = 'x'\nendpoints = ['search', 'delete']\n", "endpoints must be"),
         ("[keys.a]\nkey = 'x'\nrequests_per_minute = 0\n", "positive integer"),
         ("[keys.a]\nkey = 'x'\nkey_sha256 = 'ab'\n", "not both"),
-        ("[keys.a]\nallow_answers = true\n", "needs key or key_sha256"),
+        ("[keys.a]\nkey = ''\n", "key must be a non-empty string"),
+        ("[keys.a]\nkey_sha256 = 3\n", "key_sha256 must be hex"),
         ("[keys.a]\nkey_sha256 = 'abcd'\n", "64 hex characters"),
         ("[default]\nkey = 'x'\n", "can't have a key"),
         ("[keys.a]\nkey = 'x'\n[keys.b]\nkey = 'x'\n", "more than once"),
@@ -356,3 +443,22 @@ def test_mcp_http_applies_the_callers_key_policy(tmp_path, hits):
         )
     assert "not allowed to use /extract" in refused
     assert "Installation" in allowed
+
+
+def test_a_locked_server_says_how_to_get_a_key_and_takes_one_without_a_restart(tmp_path, hits):
+    path = store(tmp_path)
+    settings = Settings(key_store=path, allow_private_networks=True, _env_file=None)
+    fetcher = Fetcher(httpx.AsyncClient(transport=mock_transport()), settings)
+    service = SearchService(FakeProvider(hits), fetcher, FakeAnswerer())
+    app = create_app(settings, service, live(PolicySet.from_settings(settings)))
+    with TestClient(app, base_url="http://localhost:8000") as api:
+        locked = api.post("/search", json={"query": "q"})
+        locked_mcp = api.post("/mcp", json={})
+        key, _ = create(path, "claude-code")
+        made = api.post("/search", json={"query": "q"}, headers=auth(key))
+        wrong = api.post("/search", json={"query": "q"}, headers=auth("not-a-key"))
+    for refused in (locked, locked_mcp):
+        assert refused.status_code == 401
+        assert "siftdog keys create <agent-name>" in refused.json()["detail"]["error"]
+    assert made.status_code == 200
+    assert wrong.json() == {"detail": {"error": "Unauthorized: missing or invalid API key"}}

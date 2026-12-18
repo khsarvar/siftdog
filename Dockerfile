@@ -5,9 +5,10 @@ COPY pyproject.toml README.md LICENSE ./
 COPY src ./src
 RUN pip install --no-cache-dir .
 
-# With no keys set, the server makes one here on its first start instead of refusing to start
-# (see keyfile.py). Mount a volume at /data to keep it across containers.
-ENV KEY_FILE=/data/api-key
+# Keys made with `siftdog keys create <agent-name>` (`docker exec <container> siftdog keys ...`)
+# are kept here, as hashes; until one exists, every request is refused (see keys.py). Mount a
+# volume at /data to keep them across containers.
+ENV KEY_STORE=/data/keys.json
 RUN mkdir -p /data
 
 EXPOSE 8000

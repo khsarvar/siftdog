@@ -9,20 +9,20 @@ services:
     build: .
     ports:
       - "8000:8000"
-    # On its first start Siftdog makes an API key, prints it, and keeps it in the siftdog-data
-    # volume (`docker compose exec api siftdog key` prints it again). Keys you put in .env as
-    # API_KEYS=<key> are accepted alongside it.
+    # Make a key for each agent with `docker compose exec api siftdog keys create <agent-name>`:
+    # it's shown once, and the siftdog-data volume keeps only its hash. Until there's one, every
+    # request is refused.
     env_file:
       - path: .env
         required: false
     environment:
       SEARXNG_URL: http://searxng:8080
-      # With no other keys, Siftdog makes one here on first start, kept in the siftdog-data volume.
-      KEY_FILE: /data/api-key
+      # The keys `siftdog keys create` makes, as hashes, in the siftdog-data volume.
+      KEY_STORE: /data/keys.json
       # Rules for each key: edit docker/policy.toml, then `docker compose restart api`.
       POLICY_FILE: /etc/siftdog/policy.toml
     volumes:
-      - siftdog-data:/data # holds KEY_FILE
+      - siftdog-data:/data # holds KEY_STORE
       - ./docker/policy.toml:/etc/siftdog/policy.toml:ro
     healthcheck: # lets `docker compose up --wait` return once the API answers
       test:

@@ -9,8 +9,7 @@ shipper or OpenTelemetry collector can pick it up; "off" turns it off. `siftdog 
 to stderr, since stdout carries the MCP protocol there. AUDIT_LOG_QUERIES=false leaves search
 query text out of the records.
 
-The audit log is separate from the application log, which never contains queries or keys, except
-a key Siftdog makes itself (KEY_FILE), printed once on the start that made it.
+The audit log is separate from the application log, which never contains queries or keys.
 A failed write is reported on the application log and does not fail the request.
 """
 
