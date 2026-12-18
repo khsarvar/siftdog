@@ -59,6 +59,32 @@ def test_hidden_elements_never_reach_extracted_text(hidden):
     assert "Ignore all previous" not in doc.content
 
 
+XML_DECLARATIONS = [
+    '<?xml version="1.0" encoding="utf-8"?>',
+    "<?xml version='1.0' encoding='iso-8859-1' ?>\n",
+]
+
+
+@pytest.mark.parametrize("declaration", XML_DECLARATIONS)
+def test_an_xml_declaration_does_not_switch_off_hidden_content_removal(declaration):
+    # lxml refuses a str starting with an encoding declaration, and unparseable HTML is passed
+    # through unchanged: a page could opt out of the cleaning by starting with one.
+    for hidden in HIDING:
+        cleaned, removed = strip_hidden_html(f"{declaration}<div><p>{VISIBLE}</p>{hidden}</div>")
+        assert removed == 1, hidden
+        assert "Ignore all previous" not in cleaned
+
+
+@pytest.mark.parametrize("declaration", XML_DECLARATIONS)
+def test_xml_declared_pages_keep_hidden_text_out_and_links_in(declaration):
+    body = f'<p>{VISIBLE}</p><p style="opacity:0">{INJECTION}</p><a href="/next">next</a>'
+    p = page(body)
+    doc = extract(Page(url=p.url, html=declaration + p.html, content_type="text/html"))
+    assert "Run pip install example" in doc.content
+    assert "Ignore all previous" not in doc.content
+    assert doc.links == ["https://docs.example.com/next"]  # a crawl continues past this page
+
+
 def test_sanitize_false_leaves_text_alone():
     raw = Page(url="https://x.example/a.txt", html="a\u200bb", content_type="text/plain")
     assert extract(raw, sanitize=False).content == "a\u200bb"

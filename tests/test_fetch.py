@@ -1,3 +1,4 @@
+import asyncio
 import gc
 
 import httpcore
@@ -9,12 +10,19 @@ import pytest
 from siftdog import __version__
 from siftdog.config import Settings
 from siftdog.extract import _images_and_links, extract
-from siftdog.fetch import Fetcher, FetchError, Page, PublicOnlyBackend, public_only_transport
+from siftdog.fetch import (
+    Fetcher,
+    FetchError,
+    Page,
+    PublicOnlyBackend,
+    _is_public,
+    public_only_transport,
+)
 from siftdog.sanitize import strip_hidden_html
 
 
-def fetcher(handler) -> Fetcher:
-    settings = Settings(_env_file=None)
+def fetcher(handler, **settings) -> Fetcher:
+    settings = Settings(_env_file=None, **settings)
     return Fetcher(httpx.AsyncClient(transport=httpx.MockTransport(handler)), settings)
 
 
@@ -32,6 +40,109 @@ async def test_blocks_redirect_to_private_address():
 
     with pytest.raises(FetchError, match="non-public"):
         await fetcher(handler).fetch("http://93.184.216.34/")
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "64:ff9b::a9fe:a9fe",  # NAT64 (DNS64) for 169.254.169.254, the cloud metadata service
+        "64:ff9b::a00:1",  # NAT64 for 10.0.0.1
+        "64:ff9b:1::a00:1",  # local-use NAT64
+        "2002:a9fe:a9fe::1",  # 6to4 for 169.254.169.254
+        "::a9fe:a9fe",  # IPv4-compatible 169.254.169.254
+        "fec0::1",  # deprecated site-local
+        "::ffff:10.0.0.1",
+    ],
+)
+def test_ipv6_forms_of_private_addresses_are_not_public(address):
+    assert not _is_public(address)
+
+
+@pytest.mark.parametrize(
+    # An IPv6-only network with DNS64 answers 64:ff9b::/96 for every IPv4-only site.
+    "address",
+    ["93.184.216.34", "64:ff9b::5db8:d822", "::ffff:93.184.216.34", "2606:4700::1111"],
+)
+def test_public_addresses_stay_public(address):
+    assert _is_public(address)
+
+
+MALFORMED = [
+    "http://example.com:99999/",  # port out of range
+    "http://example.com:http/",  # port not a number
+    "http://[oops/",  # unclosed IPv6 bracket
+]
+
+
+@pytest.mark.parametrize(
+    "url, private_ok",
+    [
+        *((url, private_ok) for url in MALFORMED for private_ok in (False, True)),
+        # Refused by the address check's lookup (with checks off, by the real DNS lookup,
+        # which this mock transport doesn't make).
+        ("http://" + "a" * 64 + ".com/", False),  # DNS label over 63 characters
+    ],
+)
+async def test_malformed_urls_fail_the_fetch_not_the_request(url, private_ok):
+    # Anything other than FetchError escapes extract/crawl as a 500 for the whole request.
+    with pytest.raises(FetchError):
+        await fetcher(lambda r: httpx.Response(200), allow_private_networks=private_ok).fetch(url)
+
+
+async def test_malformed_redirect_location_fails_the_fetch():
+    def handler(request):
+        return httpx.Response(302, headers={"location": "http://[oops"})
+
+    with pytest.raises(FetchError, match="invalid redirect location"):
+        await fetcher(handler).fetch("http://93.184.216.34/")
+
+
+async def test_fetch_timeout_bounds_the_whole_download():
+    # httpx's timeout is per network operation: a server sending a little every few seconds
+    # never trips it, and would hold one of the fetch slots all keys share.
+    async def trickle():
+        while True:
+            yield b"<p>x</p>"
+            await asyncio.sleep(0.02)
+
+    def handler(request):
+        return httpx.Response(200, headers={"content-type": "text/html"}, content=trickle())
+
+    # wait_for: without the deadline this download never ends, and the test should fail, not hang.
+    with pytest.raises(FetchError, match=r"timed out after 0\.2s"):
+        await asyncio.wait_for(
+            fetcher(handler, fetch_timeout=0.2).fetch("http://93.184.216.34/"), 5
+        )
+
+
+@pytest.mark.parametrize(
+    "content_type, body, text",
+    [
+        # No charset in the header: the page's own declaration decides.
+        ("text/html", '<meta charset="windows-1252"><p>café</p>', "café"),
+        (
+            "text/html",
+            '<meta http-equiv="Content-Type" content="text/html; charset=Shift_JIS"><p>日本語</p>',
+            "日本語",
+        ),
+        ("text/html", '<?xml version="1.0" encoding="windows-1252"?><p>café</p>', "café"),
+        # A charset Python doesn't know is ignored, as browsers do.
+        ("text/html; charset=bogus", '<meta charset="windows-1252"><p>café</p>', "café"),
+        # The header wins over the page.
+        ("text/html; charset=windows-1252", '<meta charset="utf-8"><p>café</p>', "café"),
+    ],
+)
+async def test_pages_are_decoded_with_their_declared_charset(content_type, body, text):
+    declared = (content_type + body).lower()
+    encoding = "shift_jis" if "shift_jis" in declared else "cp1252"
+
+    def handler(request):
+        return httpx.Response(
+            200, headers={"content-type": content_type}, content=body.encode(encoding)
+        )
+
+    page = await fetcher(handler).fetch("http://93.184.216.34/")
+    assert text in page.html
 
 
 async def test_rejects_binary_content():
@@ -100,6 +211,18 @@ def test_html_is_never_parsed_with_lxml_shared_parser(monkeypatch):
     images, links = _images_and_links("https://site.example/", html)
     assert (images, links) == (["https://site.example/i.png"], ["https://site.example/a"])
     assert parsed == []
+
+
+def test_unparseable_links_are_skipped_not_fatal():
+    # urljoin raises ValueError on an unclosed IPv6 bracket; that used to fail the whole page.
+    html = (
+        '<html><head><base href="http://[oops/"></head><body><a href="http://[oops">x</a>'
+        '<a href="/ok">ok</a><img src="http://[oops/i.png"><img src="/i.png"></body></html>'
+    )
+    assert _images_and_links("https://site.example/", html) == (
+        ["https://site.example/i.png"],
+        ["https://site.example/ok"],
+    )
 
 
 def test_extract_resolves_links_and_images():
@@ -183,7 +306,13 @@ async def test_connects_to_the_checked_address_with_original_hostname_for_tls():
 
 @pytest.mark.parametrize(
     "addresses",
-    [["10.0.0.1"], ["93.184.216.34", "127.0.0.1"], ["::ffff:169.254.169.254"], []],
+    [
+        ["10.0.0.1"],
+        ["93.184.216.34", "127.0.0.1"],
+        ["::ffff:169.254.169.254"],
+        ["64:ff9b::a9fe:a9fe"],
+        [],
+    ],
 )
 async def test_refuses_non_public_addresses_at_connect_time(addresses):
     client, inner = guarded([addresses])
