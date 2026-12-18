@@ -71,7 +71,7 @@ Without `API_KEYS` the container exits with a message showing how to set it.
 `/extract`, `/crawl` and `/map` work on their own. For `/search`, either point it at a SearXNG
 instance with the JSON format enabled (`-e SEARXNG_URL=http://your-searxng:8080`) or use a
 search API key (`-e SEARCH_PROVIDERS=brave -e BRAVE_API_KEY=...`). Images are published for
-`linux/amd64` and `linux/arm64`, tagged `latest` and by version (`0.5.3`, `0.5`).
+`linux/amd64` and `linux/arm64`, tagged `latest` and by version (`0.5.4`, `0.5`).
 
 ### pip
 
