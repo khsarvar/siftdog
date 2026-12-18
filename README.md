@@ -477,7 +477,8 @@ daily_requests = 2000
   them (see [the FAQ](#how-do-i-replace-expire-or-revoke-a-key)). To keep keys in the policy
   instead (GitOps, several replicas), a section can hold
   `key_sha256 = "<hex sha256 of the key>"`: `siftdog keys create <name> --print-toml` prints
-  such a section with a new key. Keys in `API_KEYS` get `[default]` and are named `api-key-1`,
+  such a section for a new key on stdout, and the key itself on stderr, so
+  `>> policy.toml` adds only the hash. Keys in `API_KEYS` get `[default]` and are named `api-key-1`,
   `api-key-2`, ...
 - Errors name the agent (`docs-agent`), never the key. Rate limits are counted per agent, in
   memory per server process, and reset on restart.

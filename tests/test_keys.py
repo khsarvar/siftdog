@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import stat
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -203,3 +204,16 @@ def test_a_store_with_a_bad_expiry_is_an_error(tmp_path):
     path.write_text(json.dumps({"version": 1, "keys": [item]}))
     with pytest.raises(KeyStoreError, match="key 1 is malformed"):
         read_store(str(path))
+
+
+def test_a_write_syncs_the_directory_so_a_crash_cant_undo_it(tmp_path, monkeypatch):
+    synced = []
+    real_fsync = os.fsync
+
+    def spy(fd):
+        synced.append(stat.S_ISDIR(os.fstat(fd).st_mode))
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", spy)
+    create(str(tmp_path / "keys.json"), "a")
+    assert synced == [False, True]  # the staged file, then its directory after the rename

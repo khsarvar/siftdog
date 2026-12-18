@@ -157,16 +157,28 @@ def check_name(name: str) -> None:
         raise KeyStoreError(f"{name!r} is reserved: pick another name for the agent")
 
 
+def read_bytes(path: str) -> bytes | None:
+    """The store file's contents, or None if it doesn't exist yet. Other OSErrors propagate."""
+    try:
+        return Path(path).expanduser().read_bytes()
+    except FileNotFoundError:
+        return None
+
+
 def read_store(path: str) -> list[StoredKey]:
     """The keys in the store at `path`; none if the file doesn't exist yet."""
-    file = Path(path).expanduser()
     try:
-        raw = json.loads(file.read_text())
-    except FileNotFoundError:
-        return []
+        data = read_bytes(path)
     except OSError as e:
         raise KeyStoreError(f"cannot read KEY_STORE {path}: {e.strerror}") from e
-    except ValueError as e:
+    return parse_store(data, path) if data is not None else []
+
+
+def parse_store(data: bytes, path: str) -> list[StoredKey]:
+    """The keys in a store file's contents; `path` is only for error messages."""
+    try:
+        raw = json.loads(data)
+    except ValueError as e:  # UnicodeDecodeError too
         raise KeyStoreError(f"KEY_STORE {path} is not valid JSON: {e}") from e
     if not isinstance(raw, dict) or not isinstance(raw.get("keys"), list):
         raise KeyStoreError(f'KEY_STORE {path} must be an object with a "keys" list')
@@ -213,8 +225,21 @@ def _write(file: Path, keys: list[StoredKey]) -> None:
             f.flush()
             os.fsync(f.fileno())
         os.replace(staging, file)
+        _sync_directory(file.parent)
     finally:
         staging.unlink(missing_ok=True)
+
+
+def _sync_directory(directory: Path) -> None:
+    """Flush the rename itself to disk: without this, a crash soon after a write can bring the
+    old store back, and with it a key just revoked."""
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass  # a filesystem that can't sync a directory; the rename stands as written
+    finally:
+        os.close(fd)
 
 
 @contextmanager

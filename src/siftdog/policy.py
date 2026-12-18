@@ -31,7 +31,6 @@ Rate limits are counted in memory, per server process, and reset when it restart
 import hashlib
 import hmac
 import logging
-import os
 import time
 import tomllib
 from collections import deque
@@ -42,7 +41,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
-from .keys import KeyStoreError, StoredKey, iso, looks_made_up, read_store
+from .keys import KeyStoreError, StoredKey, iso, looks_made_up, parse_store, read_bytes
 
 if TYPE_CHECKING:
     from .config import Settings
@@ -172,14 +171,8 @@ def _digest(key: str) -> bytes:
     return hashlib.sha256(key.encode()).digest()
 
 
-def _signature(path: str) -> tuple[int, int, int] | None:
-    """What changes when the store is rewritten (each write renames a new file into place), or
-    None if there's no store file."""
-    try:
-        st = os.stat(Path(path).expanduser())
-    except FileNotFoundError:
-        return None
-    return st.st_ino, st.st_mtime_ns, st.st_size
+def _content_hash(data: bytes | None) -> bytes | None:
+    return hashlib.sha256(data).digest() if data is not None else None
 
 
 @dataclass
@@ -199,12 +192,13 @@ class PolicySet:
     # the app writes it to the audit log.
     on_keys_changed: Callable[[dict[str, list[dict[str, Any]]]], None] | None = None
     _stored: list[_KeyEntry] = field(default_factory=list, repr=False)
-    _seen: tuple[int, int, int] | None = field(default=None, repr=False)
+    _seen: bytes | None = field(default=None, repr=False)  # SHA-256 of the store last applied
     _checked: float = field(default=float("-inf"), repr=False)
+    _reported: tuple[str, float] | None = field(default=None, repr=False)  # last problem logged
 
     @property
     def auth_required(self) -> bool:
-        return self.require_key
+        return self.require_key or self.has_keys
 
     @property
     def has_keys(self) -> bool:
@@ -229,7 +223,7 @@ class PolicySet:
     def check(self, key: str | None) -> Policy | Refusal:
         """The caller's policy, or why its key was refused."""
         self.refresh()
-        if not self.require_key:
+        if not self.auth_required:
             return replace(self.default, name="anonymous")
         if not self.has_keys:
             return Refusal(NO_KEYS_YET)
@@ -267,19 +261,25 @@ class PolicySet:
         if now - self._checked < self.reload_every:
             return
         self._checked = now
+        # The store is compared by content: it's small, and file metadata can miss a change
+        # (an inode reused with the same size and a coarse mtime). A store that can't be read
+        # or parsed isn't marked as seen, so it's tried again at the next check: a read that
+        # failed once (EMFILE, EIO) mustn't leave a revoked key working.
         try:
-            seen = _signature(self.key_store)
+            data = read_bytes(self.key_store)
         except OSError as e:
-            log.warning("cannot check KEY_STORE %s for changes: %s", self.key_store, e.strerror)
+            self._report(f"cannot read KEY_STORE {self.key_store}: {e.strerror}")
             return
+        seen = _content_hash(data)
         if seen == self._seen:
+            self._reported = None  # readable again, and unchanged
             return
-        self._seen = seen  # a broken store is reported once, not on every check
         try:
-            stored = read_store(self.key_store)
+            stored = parse_store(data, self.key_store) if data is not None else []
         except KeyStoreError as e:
-            log.error("%s; still using the keys read before", e)
+            self._report(str(e))
             return
+        self._seen, self._reported = seen, None
         before = {entry.key_id: entry.describe() for entry in self._stored}
         self._use_stored(stored)
         after = {entry.key_id: entry.describe() for entry in self._stored}
@@ -292,6 +292,14 @@ class PolicySet:
         }
         if self.on_keys_changed is not None and any(changes.values()):
             self.on_keys_changed(changes)
+
+    def _report(self, problem: str) -> None:
+        """Log a problem with the store when it's new, and then once a minute while it lasts."""
+        now = self.clock()
+        if self._reported and self._reported[0] == problem and now - self._reported[1] < 60:
+            return
+        self._reported = (problem, now)
+        log.error("%s; still using the keys read before", problem)
 
     def _use_stored(self, stored: list[StoredKey]) -> None:
         self._stored = [
@@ -385,12 +393,13 @@ class PolicySet:
         policies = cls(default=default, entries=entries, rules=rules, key_store=key_store)
         if key_store:
             try:
-                policies._seen = _signature(key_store)
-                policies._use_stored(read_store(key_store))
+                data = read_bytes(key_store)
+                policies._use_stored(parse_store(data, key_store) if data is not None else [])
             except KeyStoreError as e:
                 raise PolicyError(str(e)) from e
             except OSError as e:
                 raise PolicyError(f"cannot read KEY_STORE {key_store}: {e.strerror}") from e
+            policies._seen = _content_hash(data)
             policies._checked = policies.clock()
         policies.require_key = policies.has_keys or bool(key_store and not allow_no_auth)
         return policies

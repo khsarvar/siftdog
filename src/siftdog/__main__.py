@@ -266,8 +266,8 @@ def run_keys(argv: list[str]) -> None:
     create.add_argument(
         "--print-toml",
         action="store_true",
-        help="save nothing: print the key and a [keys.<name>] section with its SHA-256, to keep "
-        "the key in the policy instead",
+        help="save nothing: print a [keys.<name>] section with the key's SHA-256 on stdout (to "
+        "keep the key in the policy instead) and the key itself on stderr",
     )
     create.add_argument("--expires", metavar="WHEN", help=EXPIRES_HELP)
     rotate = actions.add_parser(
@@ -393,14 +393,16 @@ def rotate_key(
 
 
 def print_toml_key(name: str, policies: PolicySet) -> None:
+    """The section on stdout and the key on stderr, so `--print-toml >> policy.toml` appends
+    only the hash: a policy file is often committed, and must never hold a key."""
     check_new_name(name, policies)
     key, _ = keystore.new_key()
     print(
-        f"# The key for {name}, saved nowhere: give it to that agent, then delete this line.\n"
-        f"#   {key}\n"
-        f"[keys.{name}]\n"
-        f'key_sha256 = "{keystore.digest(key)}"'
+        f"siftdog: the key for {name}, saved nowhere, so this is the one time it's shown. Give "
+        f"it to that agent:\n  {key}\nAdd the section on stdout to the policy.",
+        file=sys.stderr,
     )
+    print(f'[keys.{name}]\nkey_sha256 = "{keystore.digest(key)}"')
 
 
 def list_keys(settings: Settings, policies: PolicySet) -> None:

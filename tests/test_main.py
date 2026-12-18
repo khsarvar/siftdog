@@ -190,9 +190,11 @@ def test_keys_create_names_the_agents_own_rules(serve, capsys, tmp_path):
 def test_keys_create_print_toml_saves_nothing(serve, capsys, tmp_path):
     path = tmp_path / "keys.json"
     keys(serve, ["create", "docs-agent", "--print-toml"], key_store=str(path))
-    out = capsys.readouterr().out
+    out, err = capsys.readouterr()
     assert not path.exists()
-    key = out.split("\n")[1].removeprefix("#   ")
+    (key,) = KEY_PATTERN.findall(err)
+    assert key not in out  # stdout is only the section, safe to append to a committed policy
+    assert out.startswith("[keys.docs-agent]\nkey_sha256 = ")
     policies = PolicySet.load([], policy=out)
     assert policies.resolve(key).name == "docs-agent"
 

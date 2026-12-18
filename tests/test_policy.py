@@ -1,6 +1,7 @@
 """Per-key policies: file parsing, key resolution, rate limits, and enforcement on every
 endpoint over REST and MCP."""
 
+import errno
 import hashlib
 import os
 import time
@@ -534,12 +535,16 @@ def test_key_store_changes_are_reported(tmp_path):
     ]
 
 
+# Long enough that no random key ID can contain it by chance.
+API_KEY = "an-api-key-from-api-keys"
+
+
 def test_the_audit_log_records_keys_their_changes_and_which_key_called(tmp_path, hits):
     path = store(tmp_path)
     old_key, old = create(path, "claude-code", made=T0)
     expiring_key, expiring = create(path, "ci-bot", T0 + timedelta(hours=1), made=T0)
     settings = Settings(
-        key_store=path, api_keys=["k1"], allow_private_networks=True, _env_file=None
+        key_store=path, api_keys=[API_KEY], allow_private_networks=True, _env_file=None
     )
     fetcher = Fetcher(httpx.AsyncClient(transport=mock_transport()), settings)
     audit = AuditLog(str(tmp_path / "audit.jsonl"))
@@ -547,8 +552,8 @@ def test_the_audit_log_records_keys_their_changes_and_which_key_called(tmp_path,
     policies = live(PolicySet.from_settings(settings))
     with TestClient(create_app(settings, service, policies)) as api:
         api.post("/search", json={"query": "q"}, headers=auth(old_key))
-        api.post("/search", json={"query": "q"}, headers=auth("k1"))
-        _, new, _ = rotate(path, "claude-code", timedelta(hours=24))
+        api.post("/search", json={"query": "q"}, headers=auth(API_KEY))
+        _, new, _ = rotate(path, "claude-code", timedelta(hours=24), made=T0)
         at(policies, T0 + timedelta(hours=2))  # ci-bot's key expired an hour ago
         api.post("/search", json={"query": "q"}, headers=auth(expiring_key))
     loaded, by_old, by_api_key, changed, expired = records(tmp_path / "audit.jsonl", True)
@@ -571,7 +576,7 @@ def test_the_audit_log_records_keys_their_changes_and_which_key_called(tmp_path,
     assert expired["key"] == "ci-bot" and expired["key_id"] == expiring.id
     assert expired["outcome"] == "refused" and expired["status"] == 401
     text = (tmp_path / "audit.jsonl").read_text()
-    for secret in (old_key, expiring_key, "k1", old.sha256):
+    for secret in (old_key, expiring_key, API_KEY, old.sha256):
         assert secret not in text
 
 
@@ -592,3 +597,69 @@ def test_key_changes_are_recorded_without_waiting_for_a_request(tmp_path, hits, 
     loaded, changed = records(tmp_path / "audit.jsonl", True)
     assert loaded["keys"] == [] and loaded["required"] is True
     assert changed["added"] == [{"key": "claude-code", "source": "KEY_STORE", "key_id": made.id}]
+
+
+def test_a_failed_read_is_tried_again_so_a_revoke_still_applies(tmp_path, monkeypatch, caplog):
+    path = store(tmp_path)
+    key, _ = create(path, "claude-code")
+    create(path, "ci-bot")
+    policies = live(PolicySet.load([], key_store=path))
+    revoke(path, "claude-code")
+
+    def out_of_files(_path):
+        raise OSError(errno.EMFILE, "Too many open files")
+
+    monkeypatch.setattr("siftdog.policy.read_bytes", out_of_files)
+    assert policies.resolve(key).name == "claude-code"  # the keys read before, for now
+    assert "cannot read KEY_STORE" in caplog.text and "Too many open files" in caplog.text
+    monkeypatch.undo()
+    assert policies.resolve(key) is None
+
+
+def test_a_store_problem_is_logged_when_new_then_once_a_minute(tmp_path, caplog):
+    path = store(tmp_path)
+    create(path, "claude-code")
+    policies = live(PolicySet.load([], key_store=path))
+    now = [0.0]
+    policies.clock, policies._checked = (lambda: now[0]), float("-inf")
+    Path(path).write_text("{ broken")
+    for second in range(60):
+        now[0] = second
+        policies.refresh()
+    assert caplog.text.count("is not valid JSON") == 1
+    now[0] = 60
+    policies.refresh()
+    assert caplog.text.count("is not valid JSON") == 2
+    Path(path).write_text('{"version": 1}')
+    now[0] = 61
+    policies.refresh()
+    assert 'must be an object with a "keys" list' in caplog.text  # a new problem, at once
+
+
+def test_a_policy_set_with_keys_requires_one_however_it_was_built():
+    policies = PolicySet(entries=PolicySet.load(["k1"]).entries)
+    assert policies.auth_required and isinstance(policies.check(None), Refusal)
+    assert policies.resolve("k1").name == "api-key-1"
+
+
+def test_a_rewrite_with_the_same_size_and_times_is_noticed(tmp_path):
+    """What an inode reused on a filesystem with coarse timestamps looks like: same inode, size
+    and mtime, other keys. The store is compared by content, so the change still applies."""
+    path = store(tmp_path)
+    old_key, _ = create(path, "a", made=T0)
+    policies = live(PolicySet.load([], key_store=path))
+    other = str(tmp_path / "other.json")
+    new_key, _ = create(other, "a", made=T0)
+    before = os.stat(path)
+    data = Path(other).read_bytes()
+    assert len(data) == before.st_size
+    with open(path, "r+b") as f:
+        f.write(data)
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = os.stat(path)
+    assert (after.st_ino, after.st_size, after.st_mtime_ns) == (
+        before.st_ino,
+        before.st_size,
+        before.st_mtime_ns,
+    )
+    assert policies.resolve(old_key) is None and policies.resolve(new_key).name == "a"
