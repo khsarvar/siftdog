@@ -25,6 +25,21 @@ Security fixes go into the latest release. Upgrade to get them: `pip install -U 
 pull `ghcr.io/siftdog/siftdog:latest`. Releases up to 0.5.3 were published as
 `ghcr.io/khsarvar/siftdog`, which no longer gets updates: switch to the new name.
 
+## Verifying a release
+
+From 0.7.0, container images are signed by this repository's release workflow with
+[Sigstore](https://www.sigstore.dev/), without a stored key. With
+[cosign](https://docs.sigstore.dev/cosign/system_config/installation/):
+
+```bash
+cosign verify ghcr.io/siftdog/siftdog:0.7.0 \
+  --certificate-identity-regexp '^https://github\.com/siftdog/siftdog/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+Each image carries its build provenance and an SBOM; the SBOM is also on the GitHub release as
+`siftdog-image.spdx.json` (the `linux/amd64` image).
+
 ## In scope
 
 - Getting around a key's policy: domains (including through redirects, crawled links and search
@@ -38,6 +53,10 @@ pull `ghcr.io/siftdog/siftdog:latest`. Releases up to 0.5.3 were published as
   expired key working at all.
 - `/mcp` answering requests addressed to a host outside `MCP_ALLOWED_HOSTS`.
 - API keys appearing in any log, or search queries in the server's own log.
+- A credential in a format the [leak checks](README.md#leak-checks) list, written as they say
+  they find it, leaving the server with `leak_checks = "block"`, or appearing in any log.
+- A change to a signed audit log that `siftdog audit verify` accepts, made without the signing key
+  (other than the limits in [Signed records](README.md#signed-records)).
 - Audit records that are missing, wrong, or that a caller can forge or split (for example by
   injecting a line break into a field).
 - Hidden text that the [cleaning](README.md#hidden-content-cleaning) claims to remove reaching
@@ -45,9 +64,11 @@ pull `ghcr.io/siftdog/siftdog:latest`. Releases up to 0.5.3 were published as
 
 ## Out of scope
 
-- The documented limits of hidden-content cleaning: stylesheet-hidden text, text coloured like
-  its background, and content changed by JavaScript. Instruction-like phrases in visible text
+- The documented limits of hidden-content cleaning: text hidden by a stylesheet, or in the colour of
+  another element's background, and content changed by JavaScript. Instruction-like phrases in visible text
   are flagged, not removed, by design.
+- The documented limits of the leak checks: secrets that are encrypted, split over requests, spelled
+  out or in no listed format.
 - Prompt injection through visible page text in general: agents should treat fetched text as
   untrusted data.
 - Deployments that turn protections off on purpose (`ALLOW_PRIVATE_NETWORKS=true`,

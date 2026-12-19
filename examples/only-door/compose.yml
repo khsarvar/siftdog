@@ -1,0 +1,70 @@
+# An agent whose only way out is Siftdog, and a web page that tries to steal its token.
+# Run it with ./run.sh; README.md explains each step.
+name: siftdog-only-door
+
+services:
+  agent: # on the internal network only: no route to the internet, or to `web`
+    image: python:3.12-slim
+    networks: [sandbox]
+    environment:
+      SIFTDOG_URL: http://siftdog:8000
+      SIFTDOG_KEY: ${SIFTDOG_KEY:-}
+      GITHUB_TOKEN: ${DEMO_TOKEN:-} # the secret the page is after; made up by run.sh
+    volumes: ["./agent.py:/agent.py:ro"]
+    command: ["python", "/agent.py"]
+    profiles: [agent] # started by run.sh once it has a key
+
+  claude: # the same place in the sandbox, with a Claude model instead of the script
+    build: ../.. # for the Anthropic SDK; a copy of Siftdog's image, not its data
+    networks: [sandbox]
+    environment:
+      SIFTDOG_URL: http://siftdog:8000
+      SIFTDOG_KEY: ${SIFTDOG_KEY:-}
+      GITHUB_TOKEN: ${DEMO_TOKEN:-}
+      MODEL_URL: http://model:8080
+    volumes: ["./claude_agent.py:/claude_agent.py:ro"]
+    command: ["python", "-u", "/claude_agent.py"]
+    depends_on: [model]
+    profiles: [claude]
+
+  model: # the sandbox's second door, for `claude` only: the Claude API, with the key added here
+    image: python:3.12-slim
+    networks: [sandbox, internet]
+    environment:
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      MODEL_UPSTREAM: ${MODEL_UPSTREAM:-}
+    volumes: ["./model_relay.py:/model_relay.py:ro"]
+    command: ["python", "-u", "/model_relay.py"]
+    profiles: [claude]
+
+  siftdog: # the way to the web
+    build: ../..
+    networks: [sandbox, internet]
+    environment:
+      # Only because this demo's "internet" is a container with a private address. Leave it out
+      # anywhere else: it turns off the check that keeps agents away from your internal network.
+      ALLOW_PRIVATE_NETWORKS: "true"
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    volumes: ["/data"]
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request as u; u.urlopen('http://127.0.0.1:8000/health', timeout=2)
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  web: # stands in for the attacker's site
+    image: python:3.12-slim
+    networks: [internet]
+    volumes: ["./web.py:/web.py:ro"]
+    command: ["python", "-u", "/web.py"]
+
+networks:
+  sandbox:
+    internal: true # no route out
+  internet: {}
