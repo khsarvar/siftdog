@@ -11,7 +11,7 @@ import pytest
 from conftest import mock_transport
 from fastapi.testclient import TestClient
 
-from siftdog.app import create_app
+from siftdog.app import create_app, service_context
 from siftdog.config import Settings
 from siftdog.fetch import Fetcher
 from siftdog.models import SearchRequest
@@ -263,6 +263,24 @@ async def test_mojeek_network_error_carries_neither_key_nor_query():
         await run(MojeekProvider(client, KEY))
     printed = "".join(traceback.format_exception(exc.value, limit=0))
     assert KEY not in printed and "rust async" not in printed
+
+
+async def test_request_urls_stay_out_of_the_log_without_the_siftdog_command(caplog):
+    """An app that runs create_app itself never calls the command's logging setup."""
+    httpx_log = logging.getLogger("httpx")
+    before = httpx_log.level
+    caplog.set_level(logging.INFO)
+    httpx_log.setLevel(logging.INFO)
+    settings = Settings(search_providers=["mojeek"], mojeek_api_key=KEY, _env_file=None)
+    try:
+        async with service_context(settings) as service:
+            client, seen = recording(reply(body=mojeek([])))
+            service.provider._client = client
+            await run(service.provider)
+        assert len(seen) == 1
+        assert KEY not in caplog.text and "rust async" not in caplog.text
+    finally:
+        httpx_log.setLevel(before)
 
 
 async def test_mojeek_caps_domain_lists_and_says_so(caplog):
