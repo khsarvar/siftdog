@@ -32,6 +32,8 @@ class Hit:
     url: str
     snippet: str
     published_date: str | None = None
+    # The backend's order is weak and it sent more than was asked for: search.py reranks.
+    rerank: bool = False
 
 
 class SearchProvider(Protocol):
@@ -347,7 +349,10 @@ class MojeekProvider:
     """Mojeek Web Search API (own index). Docs: docs.mojeek.com.
 
     Mojeek has no news search, so `topic="news"` is an ordinary search (with the caller's
-    time_range). The key travels in the query string; httpx's request log stays off for that."""
+    time_range). The key travels in the query string; httpx's request log stays off for that.
+
+    Its index often has the official page, but ranked 10th to 40th. So this asks for the largest
+    page a request can return, at no extra cost, and returns all of it for search.py to rerank."""
 
     name = "mojeek"
     URL = "https://api.mojeek.com/search"
@@ -372,7 +377,7 @@ class MojeekProvider:
             "api_key": self._api_key,
             "q": query,
             "fmt": "json",
-            "t": min(max_results, self._PAGE),
+            "t": self._PAGE,
             "tlen": 127,  # the maximum title and snippet lengths; the defaults are 56 and 160
             "dlen": 511,
         }
@@ -404,13 +409,14 @@ class MojeekProvider:
                             url=url,
                             snippet=r.get("desc") or "",
                             published_date=_iso_date(r.get("pdate")),
+                            rerank=True,
                         )
                     )
             position += len(results)
             total = (response.get("head") or {}).get("results") or 0
             if not results or len(hits) >= max_results or position > total:
                 break
-        return hits[:max_results]
+        return hits
 
     @classmethod
     def _domains(cls, domains: Sequence[str]) -> str:
