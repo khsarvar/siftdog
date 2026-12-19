@@ -1,14 +1,16 @@
-# Per-key access policy for Siftdog. Point POLICY_FILE at a copy of this file.
-# A [keys.<name>] section inherits every setting it leaves out from [default].
-# Keys listed in API_KEYS get the [default] policy. Domains also match their subdomains.
+# Per-key access policy for Siftdog. Point POLICY_FILE at a copy of this file, or put the same
+# TOML in POLICY. A [keys.<name>] section holds the rules for agent <name>, whose key
+# `siftdog keys create <name>` makes, and inherits every setting it leaves out from [default].
+# Domains also match their subdomains.
 
 [default]
-# Applies to API_KEYS keys, to keys below unless they override it, and to every caller
-# when no keys are configured (auth disabled).
+# Applies to every agent without its own section below, to keys in API_KEYS, and to every
+# caller when no key is required (on localhost, or with ALLOW_NO_AUTH).
 blocked_domains = ["internal.example.com"]
 
 [keys.docs-agent]
-key = "replace-with-a-long-random-key"     # or key_sha256 = "<hex sha256 of the key>"
+# To keep this agent's key here rather than in KEY_STORE, add key_sha256 = "<its hex sha256>"
+# (`siftdog keys create docs-agent --print-toml` prints this section with one).
 allowed_domains = ["docs.python.org", "github.com"]
 endpoints = ["search", "extract"]          # any of: search, extract, crawl, map
 allow_answers = false                      # refuse include_answer (LLM cost)

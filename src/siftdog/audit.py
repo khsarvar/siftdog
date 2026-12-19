@@ -1,7 +1,8 @@
 """Audit log: one JSON line per API or MCP operation, recording who asked (the key's policy
 name, never the key), what they asked for, every URL the server fetched on their behalf,
 what came back (each returned page's URL with a SHA-256 of the exact text handed back), and
-whether the request was refused.
+whether the request was refused. Also a `keys.loaded` line when the server starts, listing its
+keys (names, sources, IDs and expiry, never keys), and `keys.changed` when KEY_STORE changes.
 
 On by default, to stdout. AUDIT_LOG chooses the destination: "-" (stdout), "stderr", or a file
 path (appended; safe with logrotate, since the file is reopened for every record), so a log
@@ -89,18 +90,24 @@ class AuditLog:
             except OSError as e:
                 log.error("audit log write failed: %s", e.strerror or type(e).__name__)
 
-    def refusal(self, event: str, status: int, error: str) -> None:
-        """A request refused before any operation ran (unknown or missing key)."""
-        self.write(
-            {
-                "time": _now(),
-                "event": event,
-                "key": None,
-                "outcome": "refused",
-                "status": status,
-                "error": error,
-            }
-        )
+    def refusal(
+        self,
+        event: str,
+        status: int,
+        error: str,
+        key: str | None = None,
+        key_id: str | None = None,
+    ) -> None:
+        """A request refused before any operation ran: a missing or unknown key (`key` None), or
+        an expired one (`key` and `key_id` name it)."""
+        record: dict[str, Any] = {"time": _now(), "event": event, "key": key}
+        if key_id:
+            record["key_id"] = key_id
+        self.write({**record, "outcome": "refused", "status": status, "error": error})
+
+    def keys_event(self, event: str, **fields: Any) -> None:
+        """`keys.loaded` or `keys.changed`: which keys the server accepts, never the keys."""
+        self.write({"time": _now(), "event": event, **fields})
 
 
 def _now() -> str:

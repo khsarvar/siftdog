@@ -21,6 +21,13 @@ class Settings(BaseSettings):
     allow_no_auth: bool = False
     # TOML file of per-key policies (domains, endpoints, rate limits); see policy.py.
     policy_file: str = ""
+    # The same TOML given inline, for a single-file Docker Compose setup. Set one or the other.
+    policy: str = ""
+    # JSON file of the keys `siftdog keys create <agent-name>` makes, one per agent, kept as
+    # SHA-256 hashes (see keys.py). Read again when it changes. When set, the server requires a
+    # key even with none made yet ("locked") rather than refusing to start. The Docker image
+    # sets it to /data/keys.json.
+    key_store: str = ""
     # Audit log of every operation (JSON lines): "-" (stdout, the default), "stderr", a file
     # path, or "off".
     audit_log: str = "-"

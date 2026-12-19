@@ -2,13 +2,12 @@
 it may request LLM answers, how many pages one crawl may fetch, and how many requests it may
 make per minute and per day.
 
-Policies come from a TOML file named by POLICY_FILE:
+Policies come from a TOML file named by POLICY_FILE, or the same TOML inline in POLICY:
 
     [default]                       # every key without its own section, and anonymous callers
     blocked_domains = ["internal.example.com"]
 
     [keys.research-agent]           # the name shows in errors and logs; the key never does
-    key = "sk-research-..."         # or key_sha256 = "<hex sha256 of the key>"
     allowed_domains = ["python.org", "github.com"]
     endpoints = ["search", "extract"]
     requests_per_minute = 30
@@ -16,24 +15,38 @@ Policies come from a TOML file named by POLICY_FILE:
     allow_answers = false
     max_crawl_pages = 20
 
-A key section inherits every field it leaves out from [default]. Keys in API_KEYS get the
-[default] policy and are named api-key-1, api-key-2, ... in order. Limits are counted per key.
+A [keys.<name>] section gives its rules to the keys `siftdog keys create <name>` made (KEY_STORE,
+see keys.py). It can instead hold a key of its own, `key_sha256 = "<hex sha256 of the key>"` (or
+`key = "..."`), for setups that keep keys in the policy. A section inherits every field it leaves
+out from [default]. KEY_STORE keys without a section get [default], and so do keys in API_KEYS,
+named api-key-1, api-key-2, ... in order. Limits are counted per name.
 Domains match themselves and their subdomains.
+
+Whether a key is required is decided at startup and never relaxed while the server runs: an
+empty, missing or broken KEY_STORE refuses everyone, it never lets everyone in.
 
 Rate limits are counted in memory, per server process, and reset when it restarts.
 """
 
 import hashlib
 import hmac
+import logging
 import time
 import tomllib
 from collections import deque
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
+
+from .keys import KeyStoreError, StoredKey, iso, looks_made_up, parse_store, read_bytes
+
+if TYPE_CHECKING:
+    from .config import Settings
+
+log = logging.getLogger(__name__)
 
 ENDPOINTS = frozenset({"search", "extract", "crawl", "map"})
 _FIELDS = {
@@ -70,6 +83,7 @@ class Policy:
     requests_per_minute: int | None = None
     daily_requests: int | None = None
     max_crawl_pages: int | None = None
+    key_id: str | None = None  # the public ID of the KEY_STORE key that called, for the audit log
 
     def allows_host(self, host: str) -> bool:
         if not host or domain_in(host, self.blocked_domains):
@@ -85,6 +99,23 @@ class Policy:
 
 
 UNRESTRICTED = Policy()
+
+UNAUTHORIZED = "Unauthorized: missing or invalid API key"
+# A locked server (KEY_STORE set, no key made yet) says how to get one.
+NO_KEYS_YET = (
+    "Unauthorized: this server has no API keys yet. Its operator makes one for each agent "
+    "with `siftdog keys create <agent-name>`; send it as 'Authorization: Bearer <key>'"
+)
+
+
+@dataclass(frozen=True)
+class Refusal:
+    """Why a request's key was refused. `key` and `key_id` name the agent and key when the key
+    was one of ours but has expired."""
+
+    error: str
+    key: str | None = None
+    key_id: str | None = None
 
 
 def _parse(name: str, raw: dict[str, Any], base: Policy) -> Policy:
@@ -122,37 +153,192 @@ def _parse(name: str, raw: dict[str, Any], base: Policy) -> Policy:
 class _KeyEntry:
     digest: bytes  # sha256 of the key; keys are compared by digest in constant time
     policy: Policy
+    source: str  # where the key came from: API_KEYS, POLICY_FILE, POLICY or KEY_STORE
+    key_id: str | None = None  # KEY_STORE keys only
+    expires: datetime | None = None
+
+    def describe(self) -> dict[str, Any]:
+        """The key as the audit log's key events list it: never the key or its hash."""
+        record: dict[str, Any] = {"key": self.policy.name, "source": self.source}
+        if self.key_id:
+            record["key_id"] = self.key_id
+        if self.expires:
+            record["expires"] = iso(self.expires)
+        return record
 
 
 def _digest(key: str) -> bytes:
     return hashlib.sha256(key.encode()).digest()
 
 
+def _content_hash(data: bytes | None) -> bytes | None:
+    return hashlib.sha256(data).digest() if data is not None else None
+
+
 @dataclass
 class PolicySet:
     default: Policy = UNRESTRICTED
-    entries: list[_KeyEntry] = field(default_factory=list)
+    entries: list[_KeyEntry] = field(default_factory=list)  # from API_KEYS and the policy
+    # The rules of each [keys.<name>] section, for the KEY_STORE keys of agent <name>.
+    rules: dict[str, Policy] = field(default_factory=dict)
+    # Set at startup when there are keys, or KEY_STORE is set (unless ALLOW_NO_AUTH). Never
+    # cleared while serving: with every key revoked, or the store lost, nobody gets in.
+    require_key: bool = False
+    key_store: str = ""
+    reload_every: float = 1.0  # seconds between checks of KEY_STORE for changes
+    clock: Callable[[], float] = time.monotonic
+    now: Callable[[], datetime] = lambda: datetime.now(UTC)  # for key expiry
+    # Called with the keys added, removed and changed (a new expiry) when KEY_STORE changes;
+    # the app writes it to the audit log.
+    on_keys_changed: Callable[[dict[str, list[dict[str, Any]]]], None] | None = None
+    _stored: list[_KeyEntry] = field(default_factory=list, repr=False)
+    _seen: bytes | None = field(default=None, repr=False)  # SHA-256 of the store last applied
+    _checked: float = field(default=float("-inf"), repr=False)
+    _reported: tuple[str, float] | None = field(default=None, repr=False)  # last problem logged
 
     @property
     def auth_required(self) -> bool:
-        return bool(self.entries)
+        return self.require_key or self.has_keys
+
+    @property
+    def has_keys(self) -> bool:
+        return bool(self.entries or self._stored)
+
+    @property
+    def stored_names(self) -> list[str]:
+        """The agents with a key in KEY_STORE, in the order their first key was made."""
+        return list(dict.fromkeys(entry.policy.name for entry in self._stored))
+
+    def describe_keys(self) -> list[dict[str, Any]]:
+        """Every key, as the audit log lists them: name, source, ID and expiry, never the key."""
+        return [entry.describe() for entry in (*self.entries, *self._stored)]
+
+    def key_counts(self) -> dict[str, int]:
+        """How many keys came from each source, in the order they were loaded."""
+        counts: dict[str, int] = {}
+        for entry in (*self.entries, *self._stored):
+            counts[entry.source] = counts.get(entry.source, 0) + 1
+        return counts
+
+    def check(self, key: str | None) -> Policy | Refusal:
+        """The caller's policy, or why its key was refused."""
+        self.refresh()
+        if not self.auth_required:
+            return replace(self.default, name="anonymous")
+        if not self.has_keys:
+            return Refusal(NO_KEYS_YET)
+        if not key or looks_made_up(key):
+            return Refusal(UNAUTHORIZED)
+        digest = _digest(key)
+        match = None
+        # Check every entry so timing doesn't reveal which matched.
+        for entry in (*self.entries, *self._stored):
+            if hmac.compare_digest(entry.digest, digest):
+                match = entry
+        if match is None:
+            return Refusal(UNAUTHORIZED)
+        if match.expires is not None and match.expires <= self.now():
+            name = match.policy.name
+            return Refusal(
+                f"Unauthorized: this API key for {name} expired at {iso(match.expires)}. Its "
+                f"operator can make a new one with `siftdog keys rotate {name}`",
+                key=name,
+                key_id=match.key_id,
+            )
+        return match.policy
 
     def resolve(self, key: str | None) -> Policy | None:
         """The caller's policy, or None if a key is required and this one isn't valid."""
-        if not self.entries:
-            return replace(self.default, name="anonymous")
-        if not key:
-            return None
-        digest = _digest(key)
-        match = None
-        for entry in self.entries:  # check every entry so timing doesn't reveal which matched
-            if hmac.compare_digest(entry.digest, digest):
-                match = entry.policy
-        return match
+        policy = self.check(key)
+        return policy if isinstance(policy, Policy) else None
+
+    def refresh(self) -> None:
+        """Pick up keys made or revoked in KEY_STORE since the last look, checking at most once
+        every `reload_every` seconds. A store that can't be read keeps the keys read before."""
+        if not self.key_store:
+            return
+        now = self.clock()
+        if now - self._checked < self.reload_every:
+            return
+        self._checked = now
+        # The store is compared by content: it's small, and file metadata can miss a change
+        # (an inode reused with the same size and a coarse mtime). A store that can't be read
+        # or parsed isn't marked as seen, so it's tried again at the next check: a read that
+        # failed once (EMFILE, EIO) mustn't leave a revoked key working.
+        try:
+            data = read_bytes(self.key_store)
+        except OSError as e:
+            self._report(f"cannot read KEY_STORE {self.key_store}: {e.strerror}")
+            return
+        seen = _content_hash(data)
+        if seen == self._seen:
+            self._reported = None  # readable again, and unchanged
+            return
+        try:
+            stored = parse_store(data, self.key_store) if data is not None else []
+        except KeyStoreError as e:
+            self._report(str(e))
+            return
+        self._seen, self._reported = seen, None
+        before = {entry.key_id: entry.describe() for entry in self._stored}
+        self._use_stored(stored)
+        after = {entry.key_id: entry.describe() for entry in self._stored}
+        names = ", ".join(self.stored_names) or "none"
+        log.info("API keys: KEY_STORE changed; agents with a key there now: %s", names)
+        changes = {
+            "added": [after[i] for i in after if i not in before],
+            "removed": [before[i] for i in before if i not in after],
+            "changed": [after[i] for i in after if i in before and after[i] != before[i]],
+        }
+        if self.on_keys_changed is not None and any(changes.values()):
+            self.on_keys_changed(changes)
+
+    def _report(self, problem: str) -> None:
+        """Log a problem with the store when it's new, and then once a minute while it lasts."""
+        now = self.clock()
+        if self._reported and self._reported[0] == problem and now - self._reported[1] < 60:
+            return
+        self._reported = (problem, now)
+        log.error("%s; still using the keys read before", problem)
+
+    def _use_stored(self, stored: list[StoredKey]) -> None:
+        self._stored = [
+            _KeyEntry(
+                bytes.fromhex(k.sha256),
+                replace(self.rules.get(k.name) or replace(self.default, name=k.name), key_id=k.id),
+                "KEY_STORE",
+                key_id=k.id,
+                expires=k.expiry(),
+            )
+            for k in stored
+        ]
+        if self._stored:
+            self.require_key = True  # a key made while serving without keys applies at once
 
     @classmethod
-    def load(cls, api_keys: list[str], policy_file: str = "") -> "PolicySet":
+    def from_settings(cls, settings: "Settings") -> "PolicySet":
+        return cls.load(
+            settings.api_keys,
+            settings.policy_file,
+            policy=settings.policy,
+            key_store=settings.key_store,
+            allow_no_auth=settings.allow_no_auth,
+        )
+
+    @classmethod
+    def load(
+        cls,
+        api_keys: list[str],
+        policy_file: str = "",
+        *,
+        policy: str = "",
+        key_store: str = "",
+        allow_no_auth: bool = False,
+    ) -> "PolicySet":
         raw: dict[str, Any] = {}
+        source = "POLICY" if policy.strip() else "POLICY_FILE"
+        if policy_file and policy.strip():
+            raise PolicyError("set POLICY_FILE or POLICY, not both")
         if policy_file:
             path = Path(policy_file)
             try:
@@ -161,42 +347,62 @@ class PolicySet:
                 raise PolicyError(f"cannot read POLICY_FILE {policy_file}: {e.strerror}") from e
             except tomllib.TOMLDecodeError as e:
                 raise PolicyError(f"POLICY_FILE {policy_file} is not valid TOML: {e}") from e
+        elif policy.strip():
+            try:
+                raw = tomllib.loads(policy)
+            except tomllib.TOMLDecodeError as e:
+                raise PolicyError(f"POLICY is not valid TOML: {e}") from e
         unknown = set(raw) - {"default", "keys"}
         if unknown:
-            raise PolicyError(f"unknown section(s) in POLICY_FILE: {', '.join(sorted(unknown))}")
+            raise PolicyError(f"unknown section(s) in {source}: {', '.join(sorted(unknown))}")
         default = _parse("default", raw.get("default", {}), UNRESTRICTED)
         if "key" in raw.get("default", {}) or "key_sha256" in raw.get("default", {}):
             raise PolicyError("[default] can't have a key; put keys under [keys.<name>]")
         entries = [
-            _KeyEntry(_digest(k), replace(default, name=f"api-key-{i}"))
+            _KeyEntry(_digest(k), replace(default, name=f"api-key-{i}"), "API_KEYS")
             for i, k in enumerate(api_keys, 1)
         ]
+        rules: dict[str, Policy] = {}
         for name, section in (raw.get("keys") or {}).items():
             if not isinstance(section, dict):
                 raise PolicyError(f"[keys.{name}] must be a table")
             label = f"keys.{name}"
-            policy = replace(_parse(label, section, default), name=name)
+            rules[name] = replace(_parse(label, section, default), name=name)
             if "key" in section and "key_sha256" in section:
                 raise PolicyError(f"[{label}]: set key or key_sha256, not both")
-            if isinstance(section.get("key"), str) and section["key"]:
+            if "key" in section:
+                if not isinstance(section["key"], str) or not section["key"]:
+                    raise PolicyError(f"[{label}]: key must be a non-empty string")
                 digest = _digest(section["key"])
-            elif isinstance(section.get("key_sha256"), str):
+            elif "key_sha256" in section:
                 try:
                     digest = bytes.fromhex(section["key_sha256"])
-                except ValueError as e:
+                except (TypeError, ValueError) as e:
                     raise PolicyError(f"[{label}]: key_sha256 must be hex") from e
                 if len(digest) != 32:
                     raise PolicyError(f"[{label}]: key_sha256 must be 64 hex characters")
             else:
-                raise PolicyError(f"[{label}]: needs key or key_sha256")
-            entries.append(_KeyEntry(digest, policy))
+                continue  # rules only, for the keys `siftdog keys create {name}` makes
+            entries.append(_KeyEntry(digest, rules[name], source))
         digests = [e.digest for e in entries]
         if len(set(digests)) != len(digests):
-            raise PolicyError("the same key appears more than once in API_KEYS / POLICY_FILE")
+            raise PolicyError(f"the same key appears more than once in API_KEYS / {source}")
         names = [e.policy.name for e in entries]
         if len(set(names)) != len(names):
             raise PolicyError("key names must be unique (api-key-N is used for API_KEYS)")
-        return cls(default=default, entries=entries)
+        policies = cls(default=default, entries=entries, rules=rules, key_store=key_store)
+        if key_store:
+            try:
+                data = read_bytes(key_store)
+                policies._use_stored(parse_store(data, key_store) if data is not None else [])
+            except KeyStoreError as e:
+                raise PolicyError(str(e)) from e
+            except OSError as e:
+                raise PolicyError(f"cannot read KEY_STORE {key_store}: {e.strerror}") from e
+            policies._seen = _content_hash(data)
+            policies._checked = policies.clock()
+        policies.require_key = policies.has_keys or bool(key_store and not allow_no_auth)
+        return policies
 
 
 class RateLimiter:

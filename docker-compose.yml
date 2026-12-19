@@ -1,5 +1,7 @@
 name: siftdog
 
+# The same services as docker/compose.yml (the single file each release publishes), but with
+# the policy and SearXNG's settings read from files in this checkout, so you can edit them here.
 services:
   api:
     # `docker compose up` pulls the published image; `docker compose up --build` builds this checkout.
@@ -7,22 +9,38 @@ services:
     build: .
     ports:
       - "8000:8000"
-    # Put API_KEYS in .env: the server refuses to listen on the network without keys.
-    #   echo "API_KEYS=$(openssl rand -hex 32)" >> .env
+    # Make a key for each agent with `docker compose exec api siftdog keys create <agent-name>`:
+    # it's shown once, and the siftdog-data volume keeps only its hash. Until there's one, every
+    # request is refused.
     env_file:
       - path: .env
         required: false
     environment:
       SEARXNG_URL: http://searxng:8080
+      # The keys `siftdog keys create` makes, as hashes, in the siftdog-data volume.
+      KEY_STORE: /data/keys.json
       # Rules for each key: edit docker/policy.toml, then `docker compose restart api`.
       POLICY_FILE: /etc/siftdog/policy.toml
     volumes:
+      - siftdog-data:/data # holds KEY_STORE
       - ./docker/policy.toml:/etc/siftdog/policy.toml:ro
+    healthcheck: # lets `docker compose up --wait` return once the API answers
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request as u; u.urlopen('http://127.0.0.1:8000/health', timeout=2)
+      interval: 5s
+      timeout: 3s
+      retries: 3
+      start_period: 30s
     depends_on:
       - searxng
 
   searxng:
     image: searxng/searxng:latest
+    # Its logs stay out of `docker compose up`; read them with `docker compose logs searxng`.
+    attach: false
     volumes:
       - ./docker/searxng/settings.yml:/etc/searxng/settings.yml:ro
     environment:
@@ -33,3 +51,6 @@ services:
     # Not published to the host by default; uncomment to debug SearXNG directly.
     # ports:
     #   - "8080:8080"
+
+volumes:
+  siftdog-data:

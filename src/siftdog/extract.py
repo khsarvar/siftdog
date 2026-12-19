@@ -1,10 +1,16 @@
 """Turn fetched HTML into clean markdown/text, plus the images and links on the page."""
 
+import warnings
 from dataclasses import dataclass, field
 from urllib.parse import urldefrag, urljoin
 
 import lxml.etree
-import trafilatura
+
+with warnings.catch_warnings():
+    # trafilatura's downloader looks for SOCKS support, and urllib3 warns at every start that
+    # PySocks isn't installed. Siftdog never uses that downloader: pages come from fetch.py.
+    warnings.filterwarnings("ignore", message="SOCKS support in urllib3")
+    import trafilatura
 
 from .audit import note_sanitized
 from .fetch import Page

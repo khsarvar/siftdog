@@ -1,3 +1,5 @@
+import json
+
 import httpx
 import pytest
 from fastapi.testclient import TestClient
@@ -86,3 +88,9 @@ def make_client(hits):
         return TestClient(create_app(settings, service))
 
     return _make
+
+
+def records(path, keys_events: bool = False) -> list[dict]:
+    """The audit records in `path`; without keys.loaded and keys.changed unless asked for."""
+    lines = [json.loads(line) for line in path.read_text().splitlines()]
+    return [r for r in lines if keys_events or not r["event"].startswith("keys.")]

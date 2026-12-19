@@ -1,6 +1,9 @@
+import asyncio
+import contextlib
 import logging
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager
+from typing import Any
 from urllib.parse import parse_qs
 
 import httpx
@@ -28,13 +31,33 @@ from .models import (
     SearchResponse,
 )
 from .operations import OperationError, run_crawl, run_extract, run_map, run_search
-from .policy import Policy, PolicySet
+from .policy import Policy, PolicySet, Refusal
 from .providers import build_provider
 from .search import SearchService
+from .search_check import check_search
 
 log = logging.getLogger(__name__)
 bearer = HTTPBearer(auto_error=False)
-UNAUTHORIZED = "Unauthorized: missing or invalid API key"
+QUERY_KEY_WARNING = (
+    "%s sent its API key in the URL (/mcp?api_key=): URLs end up in proxy and browser logs, and "
+    "the MCP specification forbids tokens in the URL. Send it as 'Authorization: Bearer <key>' "
+    "if the client can. (Logged once per agent.)"
+)
+
+
+KEY_STORE_CHECK_EVERY = 1.0  # seconds
+
+
+@asynccontextmanager
+async def running(coro: Coroutine[Any, Any, None]) -> AsyncIterator[None]:
+    """Run `coro` in the background for the context's lifetime, then cancel it."""
+    task = asyncio.create_task(coro)
+    try:
+        yield
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
 
 
 @asynccontextmanager
@@ -72,25 +95,32 @@ class RequireApiKey:
         self.app = app
         self.policies = policies
         self.get_audit = get_audit
+        self._warned: set[str] = set()  # agents already warned about a key in the URL
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http":
-            policy = self.policies.resolve(self._key(scope))
-            if policy is None:
+            key, in_url = self._key(scope)
+            policy = self.policies.check(key)
+            if isinstance(policy, Refusal):
                 if audit := self.get_audit():
-                    audit.refusal("mcp", 401, UNAUTHORIZED)
-                response = JSONResponse({"detail": {"error": UNAUTHORIZED}}, status_code=401)
+                    audit.refusal("mcp", 401, policy.error, policy.key, policy.key_id)
+                response = JSONResponse({"detail": {"error": policy.error}}, status_code=401)
                 await response(scope, receive, send)
                 return
+            if in_url and self.policies.auth_required and policy.name not in self._warned:
+                self._warned.add(policy.name)
+                log.warning(QUERY_KEY_WARNING, policy.name)
             scope.setdefault("state", {})[POLICY_STATE] = policy
         await self.app(scope, receive, send)
 
     @staticmethod
-    def _key(scope: Scope) -> str | None:
+    def _key(scope: Scope) -> tuple[str | None, bool]:
+        """The key, and whether it came in the URL rather than the Authorization header."""
         auth = dict(scope["headers"]).get(b"authorization", b"").decode("latin-1")
         if auth[:7].lower() == "bearer ":
-            return auth[7:].strip()
-        return parse_qs(scope.get("query_string", b"").decode()).get("api_key", [None])[0]
+            return auth[7:].strip(), False
+        key = parse_qs(scope.get("query_string", b"").decode()).get("api_key", [None])[0]
+        return key, key is not None
 
 
 def create_app(
@@ -103,21 +133,44 @@ def create_app(
     settings = settings or get_settings()
     # Loaded here so an invalid POLICY_FILE stops the server before it serves anything.
     if policies is None:
-        policies = PolicySet.load(settings.api_keys, settings.policy_file)
+        policies = PolicySet.from_settings(settings)
 
     mcp = build_mcp(lambda: app.state.service, settings, policies)
     mcp_http = mcp.streamable_http_app(transport_security=transport_security(settings))
 
+    def keys_loaded() -> None:
+        if audit := current_audit():
+            audit.keys_event(
+                "keys.loaded", required=policies.auth_required, keys=policies.describe_keys()
+            )
+
+    def keys_changed(changes: dict) -> None:
+        if audit := current_audit():
+            audit.keys_event("keys.changed", source="KEY_STORE", **changes)
+
+    policies.on_keys_changed = keys_changed
+
+    async def watch_keys() -> None:
+        """Look at KEY_STORE every second even with no requests coming in, so a key change is
+        written to the audit log when it happens, not at the next request."""
+        while True:
+            await asyncio.sleep(KEY_STORE_CHECK_EVERY)
+            policies.refresh()
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         # Mounted, the MCP app's own lifespan never runs, so its session manager starts here.
-        async with mcp.session_manager.run():
+        async with mcp.session_manager.run(), contextlib.AsyncExitStack() as stack:
             if service is not None:
                 app.state.service = service
-                yield
             else:
-                async with service_context(settings) as app.state.service:
-                    yield
+                app.state.service = await stack.enter_async_context(service_context(settings))
+                # In the background: SearXNG may still be starting, and serving mustn't wait.
+                await stack.enter_async_context(running(check_search(app.state.service.provider)))
+            keys_loaded()
+            if policies.key_store:
+                await stack.enter_async_context(running(watch_keys()))
+            yield
 
     app = FastAPI(title="siftdog", version=__version__, lifespan=lifespan)
 
@@ -133,11 +186,11 @@ def create_app(
     def authorize(
         body: ApiRequest, creds: HTTPAuthorizationCredentials | None, event: str
     ) -> Policy:
-        policy = policies.resolve(creds.credentials if creds else body.api_key)
-        if policy is None:
+        policy = policies.check(creds.credentials if creds else body.api_key)
+        if isinstance(policy, Refusal):
             if audit := current_audit():
-                audit.refusal(event, 401, UNAUTHORIZED)
-            raise HTTPException(401, detail={"error": UNAUTHORIZED})
+                audit.refusal(event, 401, policy.error, policy.key, policy.key_id)
+            raise HTTPException(401, detail={"error": policy.error})
         return policy
 
     def failed(e: OperationError) -> HTTPException:

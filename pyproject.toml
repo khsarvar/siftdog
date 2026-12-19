@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "siftdog"
-version = "0.5.4"
+version = "0.6.0"
 description = "Self-hosted web search and fetch server for AI agents, with per-agent rules and an audit log of every page. Removes hidden page text. Tavily-compatible API and MCP over SearXNG, Brave, Exa, Parallel or Tavily."
 readme = "README.md"
 license = "MIT"
@@ -40,7 +40,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "pytest-asyncio>=0.24", "ruff==0.16.9"]
+dev = ["pytest>=8", "pytest-asyncio>=0.24", "pyyaml>=6", "ruff==0.16.9"]
 # Official Tavily clients, for tests/test_tavily_sdk.py (unpinned: the compat workflow tests the latest)
 compat = ["tavily-python", "langchain-tavily"]
 

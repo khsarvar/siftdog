@@ -5,7 +5,7 @@ import json
 
 import httpx
 import pytest
-from conftest import FakeProvider, mock_transport
+from conftest import FakeProvider, mock_transport, records
 from fastapi.testclient import TestClient
 from mcp.client import Client
 
@@ -23,10 +23,6 @@ key = "k-docs"
 allowed_domains = ["docs.example.com"]
 endpoints = ["search", "extract", "crawl", "map"]
 """
-
-
-def records(path) -> list[dict]:
-    return [json.loads(line) for line in path.read_text().splitlines()]
 
 
 @pytest.fixture

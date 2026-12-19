@@ -1,21 +1,26 @@
 """Per-key policies: file parsing, key resolution, rate limits, and enforcement on every
 endpoint over REST and MCP."""
 
+import errno
 import hashlib
-from datetime import date
+import os
+import time
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import httpx
 import pytest
-from conftest import FakeAnswerer, FakeProvider, mock_transport
+from conftest import FakeAnswerer, FakeProvider, mock_transport, records
 from fastapi.testclient import TestClient
 from mcp.client import Client
 
 from siftdog.app import create_app
+from siftdog.audit import AuditLog
 from siftdog.config import Settings
 from siftdog.fetch import BLOCKED, Fetcher
+from siftdog.keys import create, revoke, rotate
 from siftdog.mcp_server import build_mcp
-from siftdog.policy import Policy, PolicyError, PolicySet, RateLimiter
+from siftdog.policy import ENDPOINTS, Policy, PolicyError, PolicySet, RateLimiter, Refusal
 from siftdog.search import SearchService
 
 POLICY = """
@@ -72,12 +77,140 @@ def test_shipped_policy_files_load(name):
 
 
 def test_compose_policy_has_no_keys_of_its_own():
-    """docker compose must fail closed until the operator sets API_KEYS: a key written in the
-    repository's policy file would be the same, publicly known key on every install."""
+    """A key written in the repository's policy file would be the same, publicly known key on
+    every install: keys come from `siftdog keys create`."""
     path = ROOT / "docker/policy.toml"
     if not path.exists():
         pytest.skip("docker/policy.toml isn't in this checkout")
-    assert not PolicySet.load([], str(path)).auth_required
+    assert not PolicySet.load([], str(path)).has_keys
+
+
+def test_policy_can_be_given_inline():
+    policies = PolicySet.load(["k1"], policy=POLICY.replace("{sha}", "ab" * 32))
+    assert policies.resolve("k-docs").name == "docs-only"
+    assert policies.resolve("k1").blocked_domains == ("other.org",)
+    assert policies.key_counts() == {"API_KEYS": 1, "POLICY": 2}
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "error"),
+    [
+        ({"policy": "not toml ["}, "POLICY is not valid TOML"),
+        ({"policy": "[defaults]\n"}, "unknown section\\(s\\) in POLICY:"),
+        ({"policy": "[default]\n", "policy_file": "policy.toml"}, "POLICY_FILE or POLICY"),
+    ],
+)
+def test_invalid_inline_policy_fails_loudly(kwargs, error):
+    with pytest.raises(PolicyError, match=error):
+        PolicySet.load([], **kwargs)
+
+
+# KEY_STORE: keys made with `siftdog keys create`, applied without a restart
+
+
+def store(tmp_path) -> str:
+    return str(tmp_path / "keys.json")
+
+
+def live(policies: PolicySet) -> PolicySet:
+    """Check KEY_STORE for changes on every request, not once a second."""
+    policies.reload_every = 0
+    return policies
+
+
+def test_store_keys_get_their_agents_rules_or_default(tmp_path):
+    path = store(tmp_path)
+    docs_key, _ = create(path, "docs-only")  # its section also holds a key of its own
+    other_key, _ = create(path, "other-agent")
+    text = POLICY + '\n[keys.reader]\nendpoints = ["extract"]\n'
+    reader_key, _ = create(path, "reader")
+    policies = PolicySet.load(["k1"], policy_file(tmp_path, text), key_store=path)
+    assert policies.resolve(docs_key).allowed_domains == ("docs.example.com",)
+    reader = policies.resolve(reader_key)
+    assert reader.name == "reader" and reader.endpoints == {"extract"}
+    assert reader.blocked_domains == ("other.org",)  # inherited from [default]
+    other = policies.resolve(other_key)
+    assert other.name == "other-agent" and other.endpoints == ENDPOINTS
+    assert policies.key_counts() == {"API_KEYS": 1, "POLICY_FILE": 2, "KEY_STORE": 3}
+    assert policies.stored_names == ["docs-only", "other-agent", "reader"]
+
+
+def test_a_section_without_a_key_is_rules_only(tmp_path):
+    text = '[keys.reader]\nendpoints = ["extract"]\n'
+    policies = PolicySet.load([], policy_file(tmp_path, text))
+    assert not policies.has_keys and not policies.auth_required
+    assert policies.rules["reader"].endpoints == {"extract"}
+
+
+def test_a_key_store_without_keys_refuses_everyone(tmp_path):
+    policies = PolicySet.load([], key_store=store(tmp_path))
+    assert policies.auth_required and not policies.has_keys
+    assert policies.resolve(None) is None and policies.resolve("anything") is None
+
+
+def test_keys_made_and_revoked_apply_without_a_restart(tmp_path):
+    path = store(tmp_path)
+    policies = live(PolicySet.load([], key_store=path))
+    key, stored = create(path, "claude-code")
+    assert policies.resolve(key).name == "claude-code"
+    revoke(path, stored.id)
+    assert policies.resolve(key) is None
+
+
+def test_losing_every_key_never_lets_everyone_in(tmp_path):
+    """Revoking every key, or losing the store, must refuse everyone: an empty store never
+    means "no key needed"."""
+    path = store(tmp_path)
+    key, _ = create(path, "claude-code")
+    policies = live(PolicySet.load([], key_store=path))
+    revoke(path, "claude-code")
+    assert policies.resolve(None) is None and policies.resolve(key) is None
+    os.remove(path)
+    assert policies.resolve(None) is None
+
+
+def test_store_is_checked_at_most_once_a_second(tmp_path):
+    path = store(tmp_path)
+    now = [100.0]
+    policies = PolicySet.load([], key_store=path)
+    policies.clock, policies._checked = (lambda: now[0]), now[0]
+    key, _ = create(path, "claude-code")
+    assert policies.resolve(key) is None  # not looked at again yet
+    now[0] += 1
+    assert policies.resolve(key).name == "claude-code"
+
+
+def test_a_broken_store_keeps_the_keys_read_before(tmp_path, caplog):
+    path = store(tmp_path)
+    key, _ = create(path, "claude-code")
+    policies = live(PolicySet.load([], key_store=path))
+    Path(path).write_text("{ broken")
+    assert policies.resolve(key).name == "claude-code"
+    assert "is not valid JSON" in caplog.text
+    assert "still using the keys read before" in caplog.text
+
+
+def test_a_broken_store_at_startup_is_an_error(tmp_path):
+    Path(store(tmp_path)).write_text("{ broken")
+    with pytest.raises(PolicyError, match="KEY_STORE .* is not valid JSON"):
+        PolicySet.load([], key_store=store(tmp_path))
+
+
+def test_allow_no_auth_serves_without_keys_until_one_is_made(tmp_path):
+    path = store(tmp_path)
+    policies = live(PolicySet.load([], key_store=path, allow_no_auth=True))
+    assert policies.resolve(None).name == "anonymous"
+    key, _ = create(path, "claude-code")
+    assert policies.resolve(None) is None and policies.resolve(key).name == "claude-code"
+    revoke(path, "claude-code")
+    assert policies.resolve(None) is None  # once keys are required, they stay required
+
+
+def test_made_up_keys_in_the_store_format_are_refused(tmp_path):
+    path = store(tmp_path)
+    key, _ = create(path, "claude-code")
+    policies = PolicySet.load([], key_store=path)
+    assert policies.resolve(key[:-1] + ("a" if key[-1] != "a" else "b")) is None
 
 
 def test_key_sections_inherit_default_and_api_keys_get_default(tmp_path):
@@ -105,7 +238,8 @@ def test_no_keys_means_anonymous_default_policy(tmp_path):
         ("[keys.a]\nkey = 'x'\nendpoints = ['search', 'delete']\n", "endpoints must be"),
         ("[keys.a]\nkey = 'x'\nrequests_per_minute = 0\n", "positive integer"),
         ("[keys.a]\nkey = 'x'\nkey_sha256 = 'ab'\n", "not both"),
-        ("[keys.a]\nallow_answers = true\n", "needs key or key_sha256"),
+        ("[keys.a]\nkey = ''\n", "key must be a non-empty string"),
+        ("[keys.a]\nkey_sha256 = 3\n", "key_sha256 must be hex"),
         ("[keys.a]\nkey_sha256 = 'abcd'\n", "64 hex characters"),
         ("[default]\nkey = 'x'\n", "can't have a key"),
         ("[keys.a]\nkey = 'x'\n[keys.b]\nkey = 'x'\n", "more than once"),
@@ -312,3 +446,220 @@ def test_mcp_http_applies_the_callers_key_policy(tmp_path, hits):
         )
     assert "not allowed to use /extract" in refused
     assert "Installation" in allowed
+
+
+def test_a_locked_server_says_how_to_get_a_key_and_takes_one_without_a_restart(tmp_path, hits):
+    path = store(tmp_path)
+    settings = Settings(key_store=path, allow_private_networks=True, _env_file=None)
+    fetcher = Fetcher(httpx.AsyncClient(transport=mock_transport()), settings)
+    service = SearchService(FakeProvider(hits), fetcher, FakeAnswerer())
+    app = create_app(settings, service, live(PolicySet.from_settings(settings)))
+    with TestClient(app, base_url="http://localhost:8000") as api:
+        locked = api.post("/search", json={"query": "q"})
+        locked_mcp = api.post("/mcp", json={})
+        key, _ = create(path, "claude-code")
+        made = api.post("/search", json={"query": "q"}, headers=auth(key))
+        wrong = api.post("/search", json={"query": "q"}, headers=auth("not-a-key"))
+    for refused in (locked, locked_mcp):
+        assert refused.status_code == 401
+        assert "siftdog keys create <agent-name>" in refused.json()["detail"]["error"]
+    assert made.status_code == 200
+    assert wrong.json() == {"detail": {"error": "Unauthorized: missing or invalid API key"}}
+
+
+# Expiry, rotation and key events
+
+T0 = datetime(2026, 12, 18, 10, 0, tzinfo=UTC)
+
+
+def at(policies: PolicySet, when: datetime) -> PolicySet:
+    policies.now = lambda: when
+    return policies
+
+
+def test_an_expired_key_is_refused_by_name(tmp_path):
+    path = store(tmp_path)
+    key, stored = create(path, "ci-bot", T0 + timedelta(days=90), made=T0)
+    policies = PolicySet.load([], key_store=path)
+    assert at(policies, T0 + timedelta(days=89)).resolve(key).name == "ci-bot"
+    refusal = at(policies, T0 + timedelta(days=90)).check(key)
+    assert refusal == Refusal(refusal.error, key="ci-bot", key_id=stored.id)
+    assert "expired at 2027-03-18T10:00:00Z" in refusal.error
+    assert "siftdog keys rotate ci-bot" in refusal.error
+
+
+def test_during_a_rotation_both_keys_work_until_the_old_one_expires(tmp_path):
+    path = store(tmp_path)
+    old_key, old = create(path, "claude-code", made=T0)
+    policies = live(PolicySet.load([], key_store=path))
+    new_key, new, _ = rotate(path, "claude-code", timedelta(hours=24), made=T0)
+    at(policies, T0 + timedelta(hours=23))
+    assert policies.resolve(old_key).key_id == old.id
+    assert policies.resolve(new_key).key_id == new.id
+    assert policies.stored_names == ["claude-code"]
+    at(policies, T0 + timedelta(hours=24))
+    assert policies.check(old_key).key_id == old.id  # refused, as expired
+    assert policies.resolve(new_key).name == "claude-code"
+
+
+def test_only_key_store_keys_have_an_id(tmp_path):
+    path = store(tmp_path)
+    key, stored = create(path, "claude-code")
+    policies = PolicySet.load(["k1"], key_store=path)
+    assert policies.resolve(key).key_id == stored.id and policies.resolve("k1").key_id is None
+
+
+def test_key_store_changes_are_reported(tmp_path):
+    path = store(tmp_path)
+    _, a = create(path, "claude-code", made=T0)
+    policies = live(PolicySet.load([], key_store=path))
+    changes = []
+    policies.on_keys_changed = changes.append
+    _, b, _ = rotate(path, "claude-code", timedelta(hours=24), made=T0)
+    policies.refresh()
+    revoke(path, a.id)
+    policies.refresh()
+    policies.refresh()  # nothing changed: nothing reported
+    entry = {"key": "claude-code", "source": "KEY_STORE"}
+    assert changes == [
+        {
+            "added": [entry | {"key_id": b.id}],
+            "removed": [],
+            "changed": [entry | {"key_id": a.id, "expires": "2026-12-19T10:00:00Z"}],
+        },
+        {
+            "added": [],
+            "removed": [entry | {"key_id": a.id, "expires": "2026-12-19T10:00:00Z"}],
+            "changed": [],
+        },
+    ]
+
+
+# Long enough that no random key ID can contain it by chance.
+API_KEY = "an-api-key-from-api-keys"
+
+
+def test_the_audit_log_records_keys_their_changes_and_which_key_called(tmp_path, hits):
+    path = store(tmp_path)
+    old_key, old = create(path, "claude-code", made=T0)
+    expiring_key, expiring = create(path, "ci-bot", T0 + timedelta(hours=1), made=T0)
+    settings = Settings(
+        key_store=path, api_keys=[API_KEY], allow_private_networks=True, _env_file=None
+    )
+    fetcher = Fetcher(httpx.AsyncClient(transport=mock_transport()), settings)
+    audit = AuditLog(str(tmp_path / "audit.jsonl"))
+    service = SearchService(FakeProvider(hits), fetcher, FakeAnswerer(), audit)
+    policies = live(PolicySet.from_settings(settings))
+    with TestClient(create_app(settings, service, policies)) as api:
+        api.post("/search", json={"query": "q"}, headers=auth(old_key))
+        api.post("/search", json={"query": "q"}, headers=auth(API_KEY))
+        _, new, _ = rotate(path, "claude-code", timedelta(hours=24), made=T0)
+        at(policies, T0 + timedelta(hours=2))  # ci-bot's key expired an hour ago
+        api.post("/search", json={"query": "q"}, headers=auth(expiring_key))
+    loaded, by_old, by_api_key, changed, expired = records(tmp_path / "audit.jsonl", True)
+    assert loaded["event"] == "keys.loaded" and loaded["required"] is True
+    assert loaded["keys"] == [
+        {"key": "api-key-1", "source": "API_KEYS"},
+        {"key": "claude-code", "source": "KEY_STORE", "key_id": old.id},
+        {
+            "key": "ci-bot",
+            "source": "KEY_STORE",
+            "key_id": expiring.id,
+            "expires": "2026-12-18T11:00:00Z",
+        },
+    ]
+    assert by_old["key"] == "claude-code" and by_old["key_id"] == old.id
+    assert by_api_key["key"] == "api-key-1" and "key_id" not in by_api_key
+    assert changed["event"] == "keys.changed" and changed["source"] == "KEY_STORE"
+    assert [k["key_id"] for k in changed["added"]] == [new.id]
+    assert [k["key_id"] for k in changed["changed"]] == [old.id]
+    assert expired["key"] == "ci-bot" and expired["key_id"] == expiring.id
+    assert expired["outcome"] == "refused" and expired["status"] == 401
+    text = (tmp_path / "audit.jsonl").read_text()
+    for secret in (old_key, expiring_key, API_KEY, old.sha256):
+        assert secret not in text
+
+
+def test_key_changes_are_recorded_without_waiting_for_a_request(tmp_path, hits, monkeypatch):
+    monkeypatch.setattr("siftdog.app.KEY_STORE_CHECK_EVERY", 0.02)
+    path = store(tmp_path)
+    settings = Settings(key_store=path, allow_private_networks=True, _env_file=None)
+    fetcher = Fetcher(httpx.AsyncClient(transport=mock_transport()), settings)
+    audit = AuditLog(str(tmp_path / "audit.jsonl"))
+    service = SearchService(FakeProvider(hits), fetcher, FakeAnswerer(), audit)
+    policies = live(PolicySet.from_settings(settings))
+    with TestClient(create_app(settings, service, policies)):
+        _, made = create(path, "claude-code")
+        for _ in range(100):
+            if len(records(tmp_path / "audit.jsonl", True)) == 2:
+                break
+            time.sleep(0.01)
+    loaded, changed = records(tmp_path / "audit.jsonl", True)
+    assert loaded["keys"] == [] and loaded["required"] is True
+    assert changed["added"] == [{"key": "claude-code", "source": "KEY_STORE", "key_id": made.id}]
+
+
+def test_a_failed_read_is_tried_again_so_a_revoke_still_applies(tmp_path, monkeypatch, caplog):
+    path = store(tmp_path)
+    key, _ = create(path, "claude-code")
+    create(path, "ci-bot")
+    policies = live(PolicySet.load([], key_store=path))
+    revoke(path, "claude-code")
+
+    def out_of_files(_path):
+        raise OSError(errno.EMFILE, "Too many open files")
+
+    monkeypatch.setattr("siftdog.policy.read_bytes", out_of_files)
+    assert policies.resolve(key).name == "claude-code"  # the keys read before, for now
+    assert "cannot read KEY_STORE" in caplog.text and "Too many open files" in caplog.text
+    monkeypatch.undo()
+    assert policies.resolve(key) is None
+
+
+def test_a_store_problem_is_logged_when_new_then_once_a_minute(tmp_path, caplog):
+    path = store(tmp_path)
+    create(path, "claude-code")
+    policies = live(PolicySet.load([], key_store=path))
+    now = [0.0]
+    policies.clock, policies._checked = (lambda: now[0]), float("-inf")
+    Path(path).write_text("{ broken")
+    for second in range(60):
+        now[0] = second
+        policies.refresh()
+    assert caplog.text.count("is not valid JSON") == 1
+    now[0] = 60
+    policies.refresh()
+    assert caplog.text.count("is not valid JSON") == 2
+    Path(path).write_text('{"version": 1}')
+    now[0] = 61
+    policies.refresh()
+    assert 'must be an object with a "keys" list' in caplog.text  # a new problem, at once
+
+
+def test_a_policy_set_with_keys_requires_one_however_it_was_built():
+    policies = PolicySet(entries=PolicySet.load(["k1"]).entries)
+    assert policies.auth_required and isinstance(policies.check(None), Refusal)
+    assert policies.resolve("k1").name == "api-key-1"
+
+
+def test_a_rewrite_with_the_same_size_and_times_is_noticed(tmp_path):
+    """What an inode reused on a filesystem with coarse timestamps looks like: same inode, size
+    and mtime, other keys. The store is compared by content, so the change still applies."""
+    path = store(tmp_path)
+    old_key, _ = create(path, "a", made=T0)
+    policies = live(PolicySet.load([], key_store=path))
+    other = str(tmp_path / "other.json")
+    new_key, _ = create(other, "a", made=T0)
+    before = os.stat(path)
+    data = Path(other).read_bytes()
+    assert len(data) == before.st_size
+    with open(path, "r+b") as f:
+        f.write(data)
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = os.stat(path)
+    assert (after.st_ino, after.st_size, after.st_mtime_ns) == (
+        before.st_ino,
+        before.st_size,
+        before.st_mtime_ns,
+    )
+    assert policies.resolve(old_key) is None and policies.resolve(new_key).name == "a"
