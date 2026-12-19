@@ -43,7 +43,9 @@ jobs:
           path: dist/
 
   pypi:
-    needs: build
+    # After docker: a version on PyPI can't be replaced, so it goes out once the image is published
+    # and signed. If docker fails, the release can be fixed and tagged again.
+    needs: [build, docker]
     runs-on: ubuntu-latest
     # Trusted publishing: PyPI must list this repo, release.yml and the `pypi` environment
     # as a (pending) publisher for the project. No API token is stored.
@@ -121,7 +123,7 @@ jobs:
           cache-to: type=gha,mode=max
       # Before `latest` moves, so it never points at an unsigned image. SECURITY.md says how to
       # verify the signature.
-      - uses: sigstore/cosign-installer@v4
+      - uses: sigstore/cosign-installer@v4.1.4 # it has no moving v4 tag
       - name: Sign the image
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
