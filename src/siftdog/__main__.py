@@ -2,7 +2,9 @@ import argparse
 import copy
 import ipaddress
 import logging
+import os
 import sys
+from collections.abc import Iterator
 from datetime import datetime, timedelta
 from typing import NoReturn
 
@@ -19,6 +21,15 @@ from .keys import KeyStoreError
 from .mcp_server import build_mcp
 from .policy import PolicyError, PolicySet
 from .search_check import without_userinfo
+from .signing import (
+    Heads,
+    Report,
+    SigningKeyError,
+    format_public_key,
+    load_key,
+    parse_public_key,
+    verify,
+)
 
 log = logging.getLogger(__name__)
 
@@ -209,7 +220,8 @@ def describe_audit(settings: Settings) -> str:
     if audit is None:
         return "off"
     queries = "" if audit.include_queries else ", search queries left out"
-    return f"{audit.destination}, one JSON line per request{queries}"
+    signed = f", signed (public key {audit.signer.public_key})" if audit.signer else ""
+    return f"{audit.destination}, one JSON line per request{queries}{signed}"
 
 
 def startup_message(host: str, port: int, settings: Settings, policies: PolicySet) -> str:
@@ -443,14 +455,140 @@ def revoke_key(agent: str, settings: Settings, policies: PolicySet) -> None:
     )
 
 
+def run_audit(argv: list[str]) -> None:
+    """`siftdog audit verify|public-key`: check a signed audit log."""
+    parser = argparse.ArgumentParser(
+        prog="siftdog audit",
+        description="Check that a signed audit log is as Siftdog wrote it.",
+    )
+    actions = parser.add_subparsers(dest="action", required=True, metavar="{verify,public-key}")
+    check = actions.add_parser(
+        "verify",
+        help="check that no record was edited, removed, added or reordered",
+        description="Check the signatures and order of every record in a log. Exits with 0 if "
+        "the log is whole, 1 if not. Lines that aren't audit records are skipped.",
+    )
+    check.add_argument(
+        "files",
+        nargs="*",
+        default=["-"],
+        metavar="FILE",
+        help="the log, oldest file first if it was rotated; '-' or nothing reads stdin",
+    )
+    check.add_argument(
+        "--public-key",
+        action="append",
+        metavar="KEY",
+        help="what `siftdog audit public-key` printed on the server (repeat it if the key was "
+        "replaced); by default, the key in AUDIT_SIGNING_KEY",
+    )
+    check.add_argument(
+        "--partial",
+        action="store_true",
+        help="accept a log that begins partway or lacks earlier runs, such as one day's records",
+    )
+    check.add_argument(
+        "--allow-unsigned",
+        action="store_true",
+        help="accept records without a signature in front of the first signed one: right if the "
+        "log goes back to before signing was turned on, but anyone could have written them",
+    )
+    actions.add_parser("public-key", help="print the key others need to verify this log")
+    args = parser.parse_args(argv)
+    path = get_settings().audit_signing_key
+    try:
+        own = load_key(path) if path else None
+        if args.action == "public-key":
+            if own is None:
+                fail(
+                    "siftdog: there's no signing key yet. Set AUDIT_SIGNING_KEY to a file path and "
+                    "start the server, which makes it."
+                )
+            print(format_public_key(own.public_key()))
+            return
+        keys = [parse_public_key(k) for k in args.public_key or []]
+    except SigningKeyError as e:
+        fail(f"siftdog: {e}")
+    if not keys:
+        if own is None:
+            fail(
+                "siftdog: no key to verify with. Pass --public-key with what `siftdog audit "
+                "public-key` prints on the server that wrote the log."
+            )
+        keys = [own.public_key()]
+    # This server's own last records, if it's this server's log. Read before the log, so that every
+    # record they name is already in it.
+    ours = own is not None and format_public_key(own.public_key()) in map(format_public_key, keys)
+    heads = Heads(path).read() if ours else None
+    try:
+        report = verify(read_lines(args.files), keys, heads)
+    except OSError as e:
+        fail(f"siftdog: cannot read {e.filename}: {e.strerror}")
+    raise SystemExit(print_report(report, args.partial, args.allow_unsigned))
+
+
+def read_lines(files: list[str]) -> Iterator[str]:
+    for name in files:
+        if name == "-":  # as UTF-8, which the log is, whatever the terminal uses
+            for line in sys.stdin.buffer:
+                yield line.decode("utf-8", errors="replace")
+        else:
+            with open(name, encoding="utf-8", errors="replace") as f:
+                yield from f
+
+
+def print_report(report: Report, partial: bool, allow_unsigned: bool, most: int = 20) -> int:
+    """Print what `siftdog audit verify` found; returns its exit code."""
+    missing = [] if partial else report.missing
+    unsigned = ""
+    if report.unsigned:
+        count = "1 record" if report.unsigned == 1 else f"{report.unsigned} records"
+        unsigned = f"{count} in front of the first signed one can't be checked"
+    failed = report.problems + missing
+    if report.records and unsigned and not allow_unsigned:
+        failed.append(f"{unsigned}. If signing was off then, --allow-unsigned accepts them")
+    if not report.records and not failed:
+        print("NOT VERIFIED: there are no signed records here")
+        return 1
+    runs = "1 run" if report.runs == 1 else f"{report.runs} runs"
+    what = f"{report.records} signed records from {runs}, {report.first_time} to {report.last_time}"
+    if failed:
+        print(f"NOT VERIFIED: {what}")
+        for problem in first_names(failed, most):
+            print(f"  {problem}")
+        if missing and not report.problems:
+            print("If that's expected, --partial checks the records that are here.")
+    else:
+        print(f"OK: {what}. None edited, removed or reordered.")
+    for gap in report.recent:
+        print(f"Note: {gap}")
+    if partial:
+        for gap in first_names(report.missing, most):
+            print(f"Note: {gap}")
+    if report.lost:
+        print(f"Note: the server couldn't write {report.lost} records (its own log says why).")
+    if unsigned and allow_unsigned:
+        print(f"Note: {unsigned}.")
+    if report.records and not report.end_checked:
+        print(
+            "Note: records cut off the end wouldn't show here. Run this on the server, where "
+            "Siftdog keeps the last record's hash, to check that too."
+        )
+    return 1 if failed else 0
+
+
 def main(argv: list[str] | None = None) -> None:
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["keys"]:
         run_keys(argv[1:])
         return
+    if argv[:1] == ["audit"]:
+        run_audit(argv[1:])
+        return
     parser = argparse.ArgumentParser(
         description="Run the Siftdog API server.",
-        epilog="`siftdog keys create <agent-name>` makes an API key: see `siftdog keys --help`.",
+        epilog="`siftdog keys create <agent-name>` makes an API key: see `siftdog keys --help`. "
+        "`siftdog audit verify` checks a signed audit log.",
     )
     parser.add_argument(
         "command",
@@ -472,6 +610,17 @@ def main(argv: list[str] | None = None) -> None:
         policies = PolicySet.from_settings(settings)
     except PolicyError as e:
         fail(f"siftdog: {e}")
+    try:
+        if audit := AuditLog.from_settings(settings):  # makes the signing key, or says why not
+            audit.check()
+    except SigningKeyError as e:
+        fail(f"siftdog: {e}")
+    except OSError as e:
+        user = f" for user ID {os.getuid()} (Siftdog's)" if hasattr(os, "getuid") else ""
+        fail(
+            f"siftdog: cannot write AUDIT_LOG {settings.audit_log}: {e.strerror}. Make it writable"
+            f"{user}, or set AUDIT_LOG=- to log to stdout."
+        )
     if args.command == "mcp":
         run_mcp_stdio(settings, policies)
         return

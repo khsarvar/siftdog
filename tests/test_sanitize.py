@@ -1,5 +1,7 @@
 """Removing hidden page content and invisible characters before text reaches the agent."""
 
+import time
+
 import httpx
 import pytest
 from conftest import FakeProvider, records
@@ -11,7 +13,7 @@ from siftdog.config import Settings
 from siftdog.extract import extract
 from siftdog.fetch import Fetcher, Page
 from siftdog.providers import Hit
-from siftdog.sanitize import count_suspicious, strip_hidden_html, strip_invisible
+from siftdog.sanitize import count_suspicious, hides, strip_hidden_html, strip_invisible
 from siftdog.search import SearchService
 
 VISIBLE = (
@@ -204,3 +206,104 @@ def test_extract_endpoint_reports_sanitizing_in_audit_log(tmp_path):
 
 def test_sanitize_setting_defaults_on():
     assert Settings(_env_file=None).sanitize_content is True
+
+
+@pytest.mark.parametrize(
+    "style",
+    [
+        "display:/* x */none",
+        "disp\\6c ay: none !important",
+        "DISPLAY : NONE",
+        "opacity: 0.01",
+        "opacity:5%",
+        "font-size:1px",
+        "font-size: .01em",
+        "position:absolute; left:-999px",
+        "text-indent:-100em",
+        "margin-left: -9999px",
+        "transform: translateX(-9999px)",
+        "transform:scale(0)",
+        "transform: translate(4px, 2px) scale(0, 1)",
+        "clip: rect(0 0 0 0)",
+        "clip:rect(1px, 1px, 1px, 1px)",
+        "clip-path: inset(50%)",
+        "height:0;overflow:hidden",
+        "position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden",
+        "color:transparent",
+        "color: rgba(0, 0, 0, 0)",
+        "color:#fff0",
+        "color:#fff;background:#fff",
+        "color:white; background-color: rgb(255,255,255)",
+        "color:#fefefe;background:#fff no-repeat",
+        "opacity:0 ! important",
+        "position:absolute;left:-9999px !\timportant",
+        "text-indent:-99999999999999px",
+        "opacity:0.000000000000",
+        "left:-9999cm",
+        "left:-1000in",
+        "top:-9999vmax",
+        "left:-1000%",
+        "left:-1e5px",
+        "font-size:1%",
+        "margin-left:-9999px;padding:4px",
+        "transform:translate(0, -9999px)",
+        "transform:translate3d(-100000px,0,0)",
+        "height:0%;overflow:hidden",
+    ],
+)
+def test_styles_that_hide_text(style):
+    assert hides(style)
+
+
+@pytest.mark.parametrize(
+    "style",
+    [
+        "",
+        ";;:;",
+        "display:block",
+        "opacity:0.5",
+        "opacity:1",
+        "font-size:10px",
+        "font-size:0.8em",
+        "left:-20px",
+        "margin-left:-50%",
+        "transform: translate(-50%, -50%)",
+        "transform: scale(0.95)",
+        "clip: rect(0, 100px, 200px, 0)",
+        "clip-path: inset(10%)",
+        "width:0",
+        "width:100%;overflow:hidden",
+        "height:0;overflow:hidden;padding-bottom:56.25%",  # keeps a video's proportions
+        "color:#333;background:#fff",
+        "color:#26a541; background:#26a541; color:white",  # the last colour counts
+        "color:#fff;background:rgba(255,255,255,0.2)",  # a tint over something darker
+        "color:#758696;background:#75869619",
+        "color:#fff;background:#fff url(dark.jpg)",
+        "color:#fff;background:linear-gradient(#fff, #000)",
+        "color:transparent;background:linear-gradient(red,blue);-webkit-background-clip:text",
+        "height:1%;overflow:hidden",
+        "width:5%;overflow:hidden",
+        "padding-bottom:9999px;margin-bottom:-9999px",  # columns of equal height
+        "margin-left:-9999px;padding-left:9999px",  # a background as wide as the window
+        "margin:0 -1000px;padding:0 1000px",
+        "margin-left:-100%",  # the "holy grail" layout
+        "transform:translate3d(-1140px, 0px, 0px)",  # a carousel at its second slide
+        "transform:translateX(-100%)",
+        "width:11400px;transform:translate3d(-5700px,0,0)",
+        "left:-9999xyz",  # not a unit, so browsers ignore it
+        "color:#fff;background-color:#fff;background-image:url(hero.jpg)",
+        "color:#fff;background-image:linear-gradient(#123, #456);background-color:#fff",
+    ],
+)
+def test_styles_that_do_not_hide_text(style):
+    assert not hides(style)
+
+
+@pytest.mark.parametrize(
+    "part", ["/*", "\\", "rgb(", "translate(-", "scale(", "clip:rect(", "0 ", "#f", "-9", ";:"]
+)
+def test_a_huge_style_is_read_in_bounded_time(part):
+    start = time.perf_counter()
+    for prop in ("color:", "background:", "transform:", "clip:", "opacity:", ""):
+        hides(prop + part * (300_000 // len(part)))
+    assert time.perf_counter() - start < 3

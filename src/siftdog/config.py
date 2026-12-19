@@ -32,6 +32,9 @@ class Settings(BaseSettings):
     # path, or "off".
     audit_log: str = "-"
     audit_log_queries: bool = True  # false = leave search query text out of audit records
+    # Ed25519 private key (PEM) that signs audit records, made if the file doesn't exist. Empty =
+    # unsigned. The Docker image sets it to /data/audit-signing-key.pem; see signing.py.
+    audit_signing_key: str = ""
 
     # Search backends in fallback order: searxng (no key), brave, exa, parallel, tavily.
     # Keyed backends use the operator's own API key below.

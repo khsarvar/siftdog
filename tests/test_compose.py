@@ -39,8 +39,11 @@ def test_keys_are_kept_in_a_volume_so_a_new_container_keeps_them():
     without the volume, recreating the container would lose every key."""
     api = load(SINGLE)["services"]["api"]
     assert api["environment"]["KEY_STORE"] == "/data/keys.json"
+    assert api["environment"]["AUDIT_SIGNING_KEY"] == "/data/audit-signing-key.pem"
     assert "siftdog-data:/data # holds KEY_STORE" in SINGLE.read_text()
-    assert "ENV KEY_STORE=/data/keys.json\n" in (ROOT / "Dockerfile").read_text()
+    dockerfile = (ROOT / "Dockerfile").read_text()
+    assert "ENV KEY_STORE=/data/keys.json\n" in dockerfile
+    assert "ENV AUDIT_SIGNING_KEY=/data/audit-signing-key.pem\n" in dockerfile
 
 
 def test_single_file_carries_the_checkouts_searxng_settings():
@@ -72,3 +75,11 @@ def test_both_files_run_the_same_services():
 def test_single_file_names_the_image_the_release_pins():
     """release.yml rewrites this exact line to the released version."""
     assert "    image: ghcr.io/siftdog/siftdog:latest\n" in SINGLE.read_text()
+
+
+@pytest.mark.parametrize("path", [SINGLE, CHECKOUT])
+def test_the_server_runs_without_privileges(path):
+    api = load(path)["services"]["api"]
+    assert api["read_only"] is True and api["cap_drop"] == ["ALL"]
+    assert api["security_opt"] == ["no-new-privileges:true"]
+    assert "\nUSER siftdog\n" in (ROOT / "Dockerfile").read_text()

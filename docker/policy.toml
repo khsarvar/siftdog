@@ -14,6 +14,7 @@ daily_requests = 5000            # resets at 00:00 UTC
 max_crawl_pages = 50             # cap on how many pages one /crawl or /map may cover
 # allowed_domains = ["docs.python.org", "github.com"]   # only these sites (and subdomains)
 # blocked_domains = ["internal.example.com"]
+# leak_checks = "record"         # a secret in a query or URL: "block" (default), "record", "off"
 
 # Give an agent its own rules in a section named after it; its key, made with
 # `siftdog keys create docs-agent`, gets them. Never put a key in this file.

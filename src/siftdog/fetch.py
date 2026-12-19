@@ -23,8 +23,9 @@ import httpcore
 import httpx
 
 from . import charsets
-from .audit import note_fetch
+from .audit import note_fetch, note_leaks
 from .config import Settings
+from .leaks import scan_all
 
 MAX_REDIRECTS = 5
 TEXT_TYPES = ("text/html", "application/xhtml+xml", "text/plain", "application/xml", "text/xml")
@@ -185,6 +186,9 @@ class Fetcher:
                             url = urljoin(url, location)
                         except ValueError as e:  # e.g. an unclosed IPv6 bracket: http://[x
                             raise FetchError(f"invalid redirect location: {e}") from e
+                        # Recorded, never refused: the site wrote this URL, not the agent.
+                        found = await scan_all(url)
+                        note_leaks([k.describe("redirect", "recorded") for k in found if k.secret])
                         continue
                     if resp.status_code >= 400:
                         raise FetchError(f"HTTP {resp.status_code}")

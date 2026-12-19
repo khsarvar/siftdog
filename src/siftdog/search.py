@@ -10,6 +10,7 @@ from .answer import AnswerGenerator
 from .audit import AuditLog
 from .extract import Document, extract
 from .fetch import Fetcher, FetchError
+from .leaks import redact
 from .models import SearchRequest, SearchResult
 from .policy import UNRESTRICTED, Policy, RateLimiter
 from .providers import Hit, ProviderError, SearchProvider
@@ -140,7 +141,7 @@ class SearchService:
         try:
             page = await self.fetcher.fetch(url, allow=policy.allows_url)
         except FetchError as e:
-            log.info("fetch failed for %s: %s", url, e)
+            log.info("fetch failed for %s: %s", redact(url), redact(str(e)))
             return None
         return await asyncio.to_thread(
             extract, page, fmt=fmt, advanced=advanced, sanitize=self.fetcher.sanitize

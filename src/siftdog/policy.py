@@ -1,6 +1,6 @@
 """Per-key access policy: which endpoints a key may call, which domains it may reach, whether
-it may request LLM answers, how many pages one crawl may fetch, and how many requests it may
-make per minute and per day.
+it may request LLM answers, how many pages one crawl may fetch, how many requests it may make
+per minute and per day, and what happens when a request contains a secret.
 
 Policies come from a TOML file named by POLICY_FILE, or the same TOML inline in POLICY:
 
@@ -14,6 +14,7 @@ Policies come from a TOML file named by POLICY_FILE, or the same TOML inline in 
     daily_requests = 2000
     allow_answers = false
     max_crawl_pages = 20
+    leak_checks = "block"           # or "record" or "off"; see leaks.py
 
 A [keys.<name>] section gives its rules to the keys `siftdog keys create <name>` made (KEY_STORE,
 see keys.py). It can instead hold a key of its own, `key_sha256 = "<hex sha256 of the key>"` (or
@@ -57,7 +58,9 @@ _FIELDS = {
     "requests_per_minute",
     "daily_requests",
     "max_crawl_pages",
+    "leak_checks",
 }
+LEAK_CHECKS = ("block", "record", "off")
 
 
 class PolicyError(ValueError):
@@ -83,6 +86,8 @@ class Policy:
     requests_per_minute: int | None = None
     daily_requests: int | None = None
     max_crawl_pages: int | None = None
+    # A request with a known credential format in it: refuse it, only record it, or don't look.
+    leak_checks: str = "block"
     key_id: str | None = None  # the public ID of the KEY_STORE key that called, for the audit log
 
     def allows_host(self, host: str) -> bool:
@@ -140,6 +145,10 @@ def _parse(name: str, raw: dict[str, Any], base: Policy) -> Policy:
         if not isinstance(raw["allow_answers"], bool):
             raise PolicyError(f"[{name}]: allow_answers must be true or false")
         values["allow_answers"] = raw["allow_answers"]
+    if "leak_checks" in raw:
+        if raw["leak_checks"] not in LEAK_CHECKS:
+            raise PolicyError(f"[{name}]: leak_checks must be one of {', '.join(LEAK_CHECKS)}")
+        values["leak_checks"] = raw["leak_checks"]
     for key in ("requests_per_minute", "daily_requests", "max_crawl_pages"):
         if key in raw:
             n = raw[key]
