@@ -1,22 +1,26 @@
-"""Keyed search backends (Brave, Exa, Parallel, Tavily), the fallback chain and its config.
+"""Keyed search backends (Brave, Exa, Mojeek, Parallel, Tavily), the fallback chain and its config.
 All HTTP goes through httpx.MockTransport; nothing touches the network."""
 
 import json
 import logging
+import traceback
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
 from conftest import mock_transport
 from fastapi.testclient import TestClient
 
-from siftdog.app import create_app
+from siftdog.app import create_app, service_context
 from siftdog.config import Settings
 from siftdog.fetch import Fetcher
+from siftdog.models import SearchRequest
 from siftdog.providers import (
     BraveProvider,
     ExaProvider,
     FallbackProvider,
     Hit,
+    MojeekProvider,
     ParallelProvider,
     ProviderError,
     SearxngProvider,
@@ -117,6 +121,174 @@ async def test_exa_maps_request_and_joins_highlights():
     assert sent["numResults"] == 5 and sent["category"] == "news"
     assert sent["includeDomains"] == ["tokio.rs"] and sent["excludeDomains"] == ["spam.example"]
     assert sent["startPublishedDate"].endswith("Z")
+
+
+# Mojeek
+
+
+def mojeek(results: list[dict], total: int | None = None, status: str = "OK") -> dict:
+    head = {"results": len(results) if total is None else total, "return": len(results)}
+    return {"response": {"status": status, "head": head, "results": results}}
+
+
+async def test_mojeek_maps_request_and_parses_results():
+    body = mojeek(
+        [
+            {
+                "title": "Tokio",
+                "url": "https://tokio.rs/",
+                "desc": "An async runtime",
+                "pdate": 1793491200,
+            },
+            {"title": "Dup", "url": "https://tokio.rs/", "desc": "duplicate"},
+            {"title": "No url"},
+            {"title": "Undated", "url": "https://u.example/", "desc": "d", "pdate": 0},
+        ]
+    )
+    client, seen = recording(reply(body=body))
+    hits = await run(
+        MojeekProvider(client, KEY),
+        time_range="m",
+        include_domains=["tokio.rs", "docs.rs"],
+        exclude_domains=["spam.example"],
+    )
+    assert hits == [
+        Hit("Tokio", "https://tokio.rs/", "An async runtime", "2026-11-01T00:00:00+00:00", True),
+        Hit("Undated", "https://u.example/", "d", rerank=True),
+    ]
+    assert len(seen) == 1
+    params = seen[0].url.params
+    assert seen[0].method == "GET" and seen[0].url.host == "api.mojeek.com"
+    assert params["api_key"] == KEY and params["fmt"] == "json"
+    assert params["q"] == "rust async runtimes" and params["s"] == "1"
+    assert params["t"] == "40"  # the most one request can return, for search.py to rerank
+    assert params["since"] == "month"
+    assert params["fi"] == ".tokio.rs,.docs.rs" and params["fe"] == ".spam.example"
+
+
+async def test_mojeek_returns_the_whole_page_from_one_request():
+    urls = [f"https://x.example/{i}" for i in range(40)]
+    client, seen = recording(reply(body=mojeek([{"title": "t", "url": u} for u in urls], 900)))
+    hits = await run(MojeekProvider(client, KEY), max_results=10)
+    assert [h.url for h in hits] == urls and len(seen) == 1
+
+
+async def test_mojeek_small_plan_is_not_paged_just_to_rerank():
+    page = [{"title": "t", "url": f"https://x.example/{i}"} for i in range(10)]
+    client, seen = recording(reply(body=mojeek(page, 900)))
+    assert len(await run(MojeekProvider(client, KEY), max_results=10)) == 10
+    assert len(seen) == 1  # each further page is another paid request
+
+
+OFFICIAL = "https://docs.tokio.rs/tutorial"
+
+
+async def top_three(flag: bool, **request) -> list[str]:
+    """What /search returns for 20 hits, the official docs ranked last, from one backend."""
+
+    class Backend:
+        async def search(self, query, **kwargs):
+            urls = [f"https://blog{i}.example/tokio" for i in range(19)] + [OFFICIAL]
+            return [Hit("tokio tasks", u, "tokio spawn tasks", rerank=flag) for u in urls]
+
+    settings = Settings(allow_private_networks=True, _env_file=None)
+    fetcher = Fetcher(httpx.AsyncClient(transport=mock_transport()), settings)
+    service = SearchService(FallbackProvider([Backend()]), fetcher, None)
+    results, _ = await service.search(SearchRequest(query="tokio tasks", max_results=3, **request))
+    return [r.url for r in results]
+
+
+async def test_search_reranks_hits_that_ask_for_it_through_a_fallback_chain():
+    assert (await top_three(True))[0] == OFFICIAL
+
+
+async def test_search_keeps_other_backends_and_news_in_their_own_order():
+    first = [f"https://blog{i}.example/tokio" for i in range(3)]
+    assert await top_three(False) == first
+    assert await top_three(True, topic="news") == first
+
+
+async def test_reranking_never_brings_back_an_excluded_domain():
+    got = await top_three(True, exclude_domains=["tokio.rs"])
+    assert len(got) == 3 and OFFICIAL not in got
+
+
+async def test_mojeek_week_becomes_a_date():
+    client, seen = recording(reply(body=mojeek([])))
+    await run(MojeekProvider(client, KEY), time_range="week")
+    sent = datetime.strptime(seen[0].url.params["since"], "%Y%m%d").replace(tzinfo=UTC)
+    assert timedelta(days=7) <= datetime.now(UTC) - sent < timedelta(days=9)
+
+
+async def test_mojeek_pages_by_what_the_plan_returns():
+    # The Startup plan returns at most 10 results whatever `t` asks for.
+    def responder(request):
+        start = int(request.url.params["s"])
+        urls = [f"https://x.example/{i}" for i in range(start, min(start + 10, 26))]
+        return httpx.Response(200, json=mojeek([{"title": "t", "url": u} for u in urls], 25))
+
+    client, seen = recording(responder)
+    hits = await run(MojeekProvider(client, KEY), max_results=40)
+    assert len(hits) == 25
+    assert [r.url.params["s"] for r in seen] == ["1", "11", "21"]
+
+
+@pytest.mark.parametrize(
+    "status, message",
+    [
+        # What Mojeek sends for a bad key and for an account with no credit, with HTTP 200
+        # (checked live, Dec 2026).
+        ("Access Denied: invalid key/password", "Mojeek rejected the API key"),
+        (
+            "Access Denied: denied due to insufficient balance",
+            "Mojeek account is out of credit",
+        ),
+        ("ERROR: Daily Limit Reached", "Mojeek rate limit or quota exceeded"),
+        ("ERROR: cannot parse rust async runtimes", "Mojeek returned an error status"),
+    ],
+)
+async def test_mojeek_errors_sent_with_http_200_are_not_empty_results(status, message):
+    client, _ = recording(reply(body=mojeek([], status=status)))
+    with pytest.raises(ProviderError) as exc:
+        await run(MojeekProvider(client, KEY))
+    assert str(exc.value) == message
+
+
+async def test_mojeek_network_error_carries_neither_key_nor_query():
+    def responder(request):
+        raise httpx.ConnectError("boom", request=request)
+
+    client, _ = recording(responder)
+    with pytest.raises(ProviderError) as exc:
+        await run(MojeekProvider(client, KEY))
+    printed = "".join(traceback.format_exception(exc.value, limit=0))
+    assert KEY not in printed and "rust async" not in printed
+
+
+async def test_request_urls_stay_out_of_the_log_without_the_siftdog_command(caplog):
+    """An app that runs create_app itself never calls the command's logging setup."""
+    httpx_log = logging.getLogger("httpx")
+    before = httpx_log.level
+    caplog.set_level(logging.INFO)
+    httpx_log.setLevel(logging.INFO)
+    settings = Settings(search_providers=["mojeek"], mojeek_api_key=KEY, _env_file=None)
+    try:
+        async with service_context(settings) as service:
+            client, seen = recording(reply(body=mojeek([])))
+            service.provider._client = client
+            await run(service.provider)
+        assert len(seen) == 1
+        assert KEY not in caplog.text and "rust async" not in caplog.text
+    finally:
+        httpx_log.setLevel(before)
+
+
+async def test_mojeek_caps_domain_lists_and_says_so(caplog):
+    client, seen = recording(reply(body=mojeek([])))
+    with caplog.at_level(logging.WARNING, logger="siftdog.providers"):
+        await run(MojeekProvider(client, KEY), include_domains=[f"d{i}.com" for i in range(30)])
+    assert len(seen[0].url.params["fi"].split(",")) == 25
+    assert "Mojeek takes 25 domains" in caplog.text
 
 
 # Parallel
