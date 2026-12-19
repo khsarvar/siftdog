@@ -1,14 +1,16 @@
 """Audit log: one JSON line per API or MCP operation, recording who asked (the key's policy
 name, never the key), what they asked for, every URL the server fetched on their behalf,
 what came back (each returned page's URL with a SHA-256 of the exact text handed back), and
-whether the request was refused. Also a `keys.loaded` line when the server starts, listing its
+whether the request was refused. Secrets found in a request are named by kind and hash, and
+replaced in the record (see leaks.py). Also a `keys.loaded` line when the server starts, listing its
 keys (names, sources, IDs and expiry, never keys), and `keys.changed` when KEY_STORE changes.
 
 On by default, to stdout. AUDIT_LOG chooses the destination: "-" (stdout), "stderr", or a file
 path (appended; safe with logrotate, since the file is reopened for every record), so a log
 shipper or OpenTelemetry collector can pick it up; "off" turns it off. `siftdog mcp` sends "-"
 to stderr, since stdout carries the MCP protocol there. AUDIT_LOG_QUERIES=false leaves search
-query text out of the records.
+query text out of the records. With AUDIT_SIGNING_KEY, records are signed and linked to each
+other, so later changes to the log show (see signing.py).
 
 The audit log is separate from the application log, which never contains queries or keys.
 A failed write is reported on the application log and does not fail the request.
@@ -26,7 +28,10 @@ from contextvars import ContextVar
 from datetime import UTC, datetime
 from typing import Any
 
+from . import __version__
 from .config import AUDIT_OFF
+from .leaks import redact_record
+from .signing import Signer
 
 log = logging.getLogger(__name__)
 
@@ -35,6 +40,8 @@ log = logging.getLogger(__name__)
 _fetches: ContextVar[list[dict] | None] = ContextVar("siftdog_audit_fetches", default=None)
 # Pages where sanitizing removed or flagged something (see sanitize.py).
 _sanitized: ContextVar[list[dict] | None] = ContextVar("siftdog_audit_sanitized", default=None)
+# Secrets and encoded data found in what the agent asked to send out (see leaks.py).
+_leaks: ContextVar[list[dict] | None] = ContextVar("siftdog_audit_leaks", default=None)
 
 REFUSED = {401, 403, 429}
 
@@ -60,35 +67,60 @@ def note_sanitized(url: str, counts: dict[str, int]) -> None:
         sanitized.append({"url": url, **counts})
 
 
+def note_leaks(found: list[dict[str, Any]]) -> None:
+    """Called with `Leak.describe()` records; a no-op outside an audited operation."""
+    leaks = _leaks.get()
+    if leaks is not None:
+        leaks.extend(leak for leak in found if leak not in leaks)
+
+
 class AuditLog:
-    def __init__(self, path: str, include_queries: bool = True):
+    def __init__(self, path: str, include_queries: bool = True, signing_key: str = ""):
         self.path = path
         self.include_queries = include_queries
+        self.signer = Signer.from_path(signing_key, self.destination) if signing_key else None
         self._lock = threading.Lock()
 
     @classmethod
     def from_settings(cls, settings) -> "AuditLog | None":
         if settings.audit_log == AUDIT_OFF:
             return None
-        return cls(settings.audit_log, settings.audit_log_queries)
+        return cls(settings.audit_log, settings.audit_log_queries, settings.audit_signing_key)
 
     @property
     def destination(self) -> str:
         return {"-": "stdout", "stderr": "stderr"}.get(self.path, self.path)
 
     def write(self, record: dict[str, Any]) -> None:
-        line = json.dumps(record, ensure_ascii=False, default=str) + "\n"
         with self._lock:
-            try:
-                if self.path in ("-", "stderr"):
-                    stream = sys.stdout if self.path == "-" else sys.stderr
-                    stream.write(line)
-                    stream.flush()
-                else:
-                    with open(self.path, "a", encoding="utf-8") as f:
-                        f.write(line)
-            except OSError as e:
-                log.error("audit log write failed: %s", e.strerror or type(e).__name__)
+            if self.signer is None:
+                self._write(record)
+                return
+            if not self.signer.started:
+                self._write_signed(self.signer, self.signer.start_record(_now(), __version__))
+            self._write_signed(self.signer, record)
+
+    def _write_signed(self, signer: Signer, record: dict[str, Any]) -> None:
+        record = signer.sign(record)
+        if self._write(record):
+            signer.written(record)
+        else:
+            signer.lost()
+
+    def _write(self, record: dict[str, Any]) -> bool:
+        line = json.dumps(record, ensure_ascii=False, default=str) + "\n"
+        try:
+            if self.path in ("-", "stderr"):
+                stream = sys.stdout if self.path == "-" else sys.stderr
+                stream.write(line)
+                stream.flush()
+            else:
+                with open(self.path, "a", encoding="utf-8") as f:
+                    f.write(line)
+        except OSError as e:
+            log.error("audit log write failed: %s", e.strerror or type(e).__name__)
+            return False
+        return True
 
     def refusal(
         self,
@@ -125,8 +157,10 @@ async def audited(
     record: dict[str, Any] = {"time": _now(), "event": event, "key": key, **fields}
     fetches: list[dict] = []
     sanitized: list[dict] = []
+    leaks: list[dict] = []
     token = _fetches.set(fetches)
     sanitized_token = _sanitized.set(sanitized)
+    leaks_token = _leaks.set(leaks)
     start = time.perf_counter()
     try:
         yield record
@@ -142,12 +176,15 @@ async def audited(
     finally:
         _fetches.reset(token)
         _sanitized.reset(sanitized_token)
+        _leaks.reset(leaks_token)
         record["fetches"] = fetches
         if sanitized:
             record["sanitized"] = sanitized
+        if leaks:
+            record["leaks"] = leaks
         record["duration_ms"] = round((time.perf_counter() - start) * 1000)
         if audit is not None:
-            audit.write(record)
+            audit.write(redact_record(record))
 
 
 def returned(url: str, text: str, raw_text: str | None = None) -> dict[str, str]:

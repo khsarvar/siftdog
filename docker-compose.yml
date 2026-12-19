@@ -19,11 +19,19 @@ services:
       SEARXNG_URL: http://searxng:8080
       # The keys `siftdog keys create` makes, as hashes, in the siftdog-data volume.
       KEY_STORE: /data/keys.json
+      # Signs the audit log, so changes to it show; made at first start. Check the log with:
+      #   docker compose logs --no-log-prefix api | docker compose exec -T api siftdog audit verify
+      AUDIT_SIGNING_KEY: /data/audit-signing-key.pem
       # Rules for each key: edit docker/policy.toml, then `docker compose restart api`.
       POLICY_FILE: /etc/siftdog/policy.toml
     volumes:
-      - siftdog-data:/data # holds KEY_STORE
+      - siftdog-data:/data # holds KEY_STORE and AUDIT_SIGNING_KEY
       - ./docker/policy.toml:/etc/siftdog/policy.toml:ro
+    # The server needs no privileges and writes only to /data.
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     healthcheck: # lets `docker compose up --wait` return once the API answers
       test:
         - CMD

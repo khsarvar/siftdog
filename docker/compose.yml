@@ -27,6 +27,9 @@ services:
       SEARXNG_URL: http://searxng:8080
       # The keys `siftdog keys create` makes, as hashes, in the siftdog-data volume.
       KEY_STORE: /data/keys.json
+      # Signs the audit log, so changes to it show; made at first start. Check the log with:
+      #   docker compose logs --no-log-prefix api | docker compose exec -T api siftdog audit verify
+      AUDIT_SIGNING_KEY: /data/audit-signing-key.pem
       # The rules for every key: edit them here, then apply them with `docker compose up -d`.
       # policy.example.toml in the repository describes every setting.
       POLICY: |
@@ -37,6 +40,7 @@ services:
         max_crawl_pages = 50             # cap on how many pages one /crawl or /map may cover
         # allowed_domains = ["docs.python.org", "github.com"]   # only these sites (and subdomains)
         # blocked_domains = ["internal.example.com"]
+        # leak_checks = "record"         # a secret in a query or URL: "block" (default), "record", "off"
 
         # Give an agent its own rules in a section named after it; its key, made with
         # `siftdog keys create docs-agent`, gets them. Never put a key in this file.
@@ -46,7 +50,12 @@ services:
         # endpoints = ["search", "extract"]       # any of: search, extract, crawl, map
         # allow_answers = false                   # refuse include_answer
     volumes:
-      - siftdog-data:/data # holds KEY_STORE
+      - siftdog-data:/data # holds KEY_STORE and AUDIT_SIGNING_KEY
+    # The server needs no privileges and writes only to /data.
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     healthcheck: # lets `docker compose up --wait` return once the API answers
       test:
         - CMD

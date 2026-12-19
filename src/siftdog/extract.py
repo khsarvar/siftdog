@@ -14,6 +14,7 @@ with warnings.catch_warnings():
 
 from .audit import note_sanitized
 from .fetch import Page
+from .leaks import redact
 from .sanitize import Report, count_suspicious, parse_html, strip_hidden_html, strip_invisible
 
 
@@ -51,9 +52,10 @@ def _extract(page: Page, html: str, *, fmt: str, advanced: bool) -> Document:
     if page.content_type == "text/plain":
         return Document(url=page.url, title="", content=html.strip())
 
+    url = redact(page.url)  # trafilatura logs it when a page has no content
     content = trafilatura.extract(
         html,
-        url=page.url,
+        url=url,
         output_format="markdown" if fmt == "markdown" else "txt",
         include_tables=True,
         include_links=False,
@@ -65,7 +67,7 @@ def _extract(page: Page, html: str, *, fmt: str, advanced: bool) -> Document:
     # extensive=False: take dates only from structured markup (meta tags, JSON-LD, <time>, the
     # URL). Extensive search guesses from free text and footers, which on reference pages
     # yields confident nonsense (docs.python.org's 3.14 notes came back as 2010-03-14).
-    meta = trafilatura.extract_metadata(html, default_url=page.url, extensive=False)
+    meta = trafilatura.extract_metadata(html, default_url=url, extensive=False)
     images, links = _images_and_links(page.url, html)
     return Document(
         url=page.url,
