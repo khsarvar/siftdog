@@ -5,7 +5,9 @@ SearXNG needs no key. Brave, Exa, Parallel and Tavily use the operator's own API
 `SEARCH_PROVIDERS` lists the backends in order; `FallbackProvider` moves to the next one when a
 backend fails or finds nothing. Queries and API keys are never logged."""
 
+import html
 import logging
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -210,10 +212,16 @@ class BraveProvider:
     URL = "https://api.search.brave.com/res/v1/web/search"
     _FRESHNESS = {"day": "pd", "week": "pw", "month": "pm", "year": "py"}
     _PAGE = 20  # Brave's maximum `count`
+    _HIGHLIGHT = re.compile(r"</?(?:strong|b|em)>", re.I)
 
     def __init__(self, client: httpx.AsyncClient, api_key: str):
         self._client = client
         self._headers = {"X-Subscription-Token": api_key, "Accept": "application/json"}
+
+    @classmethod
+    def _text(cls, value: str | None) -> str:
+        """Brave sends HTML: the query's words in <strong>, and characters as entities."""
+        return html.unescape(cls._HIGHLIGHT.sub("", value or ""))
 
     async def search(
         self,
@@ -247,9 +255,9 @@ class BraveProvider:
                     seen.add(url)
                     hits.append(
                         Hit(
-                            title=r.get("title") or "",
+                            title=self._text(r.get("title")),
                             url=url,
-                            snippet=r.get("description") or "",
+                            snippet=self._text(r.get("description")),
                             published_date=r.get("page_age"),
                         )
                     )

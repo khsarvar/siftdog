@@ -360,3 +360,21 @@ async def test_searxng_http_errors_do_not_include_the_query():
     with pytest.raises(ProviderError) as exc:
         await run(SearxngProvider(client, "http://sx"))
     assert str(exc.value) == "SearXNG returned HTTP 503"
+
+
+async def test_brave_highlights_and_entities_become_plain_text():
+    result = {
+        "url": "https://docs.example.com/generics",
+        "title": "Rust &amp; <strong>generics</strong>",
+        "description": "It&#x27;s written as <strong>Vec</strong>&lt;T&gt;.",
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"web": {"results": [result]}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        hits = await BraveProvider(client, "k").search(
+            "rust generics", topic="general", time_range=None, max_results=5
+        )
+    assert hits[0].title == "Rust & generics"
+    assert hits[0].snippet == "It's written as Vec<T>."
