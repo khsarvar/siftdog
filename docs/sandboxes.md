@@ -9,14 +9,20 @@ Three things are the same everywhere:
 - **Siftdog runs outside the sandbox.** Hosted sandboxes (E2B, Vercel, Cloudflare, GitHub) need it
   at a public hostname with HTTPS: put a TLS proxy in front, give every agent its own key, and set
   `MCP_ALLOWED_HOSTS=search.example.com` if agents use `/mcp`.
-- **The model's API is a second door** when the agent itself runs inside the sandbox. Allow that
-  host too, and nothing else.
+- **The model's API is a second door** when the agent itself runs inside the sandbox. Allowing that
+  host and no other isn't enough to close it: with web search, web fetch or code execution tools,
+  MCP servers, or images and documents given as links, the provider's servers open addresses for
+  whoever sends the request. Turn those off for the API key where the provider lets you, or put a
+  gateway in front that refuses them and holds the key, like
+  [`model_relay.py`](../examples/only-door/model_relay.py).
 - **Check it from inside.** The first command should fail, the second should work:
 
   ```bash
   curl -m 5 https://example.com
   curl https://search.example.com/health
   ```
+
+  Try the machine the sandbox runs on as well: services there are often within reach.
 
 Settings below are from each product's documentation in December 2026. The Docker Compose setup is
 the one we run ourselves, in [`examples/only-door`](../examples/only-door/README.md); tell us in an
@@ -29,10 +35,17 @@ network: see the README's
 [example](../README.md#make-it-the-only-door), or run the
 [demo](../examples/only-door/README.md).
 
+`internal` alone leaves one thing open: the Docker host has an address on the network, so the agent
+can reach whatever listens on the host, such as a database or another container's published port.
+`gateway_mode_ipv4: isolated` (and `ipv6`), as in the example, takes that address away. It needs
+Docker Engine 28 or later. Docs:
+[gateway modes](https://docs.docker.com/engine/network/port-publishing/).
+
 ## Claude Code
 
 The sandbox covers shell commands only. Claude's own WebFetch and WebSearch, and MCP servers, run
-outside it, so deny those two and add Siftdog's tools instead. In `settings.json`:
+outside it, so deny those two and add Siftdog's tools instead. In your own
+`~/.claude/settings.json`, or a file given with `--settings`:
 
 ```json
 {
@@ -51,8 +64,10 @@ claude mcp add --transport http siftdog https://search.example.com/mcp \
   --header "Authorization: Bearer $SIFTDOG_KEY"
 ```
 
-`strictAllowlist` refuses other hosts instead of asking. To keep a repository or user from loosening
-this, put the settings in managed settings with `"allowManagedDomainsOnly": true`. Any other MCP
+`strictAllowlist` refuses other hosts instead of asking. **In a repository's `.claude/settings.json`
+it does nothing**: Claude Code reads it only from user settings, managed settings and `--settings`.
+To keep a repository or user from loosening this, put the settings in managed settings with
+`"allowManagedDomainsOnly": true`. Any other MCP
 server you add is another door: it isn't sandboxed. Docs:
 [setup](https://code.claude.com/docs/en/sandbox-setup),
 [what is covered](https://code.claude.com/docs/en/sandbox-reference),

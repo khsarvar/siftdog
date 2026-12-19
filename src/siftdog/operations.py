@@ -17,7 +17,7 @@ from .config import Settings
 from .crawl import normalize_start_url, traverse
 from .extract import extract
 from .fetch import BLOCKED, FetchError
-from .leaks import TOO_LONG, scan
+from .leaks import TOO_LONG, scan_all
 from .models import (
     CrawlRequest,
     CrawlResponse,
@@ -35,6 +35,8 @@ from .providers import ProviderError
 from .search import SearchService
 
 log = logging.getLogger(__name__)
+
+MAX_URLS = 20  # in one /extract
 
 
 class OperationError(Exception):
@@ -60,13 +62,13 @@ def admit(service: SearchService, policy: Policy, endpoint: str) -> None:
         raise OperationError(429, f"key '{policy.name}': {reason}", {"Retry-After": retry})
 
 
-def leak_refusal(policy: Policy, where: str, *texts: str) -> str | None:
+async def leak_refusal(policy: Policy, where: str, *texts: str) -> str | None:
     """Check text the agent wrote before any of it is sent (DNS lookups included). Records what
     was found; returns the reason to refuse if it holds a secret (or is too long to check) and the
     key's policy blocks."""
     if policy.leak_checks == "off":
         return None
-    found = [leak for text in texts for leak in scan(text)]
+    found = await scan_all(*texts)
     blocks = policy.leak_checks == "block"
     note_leaks(
         [k.describe(where, "blocked" if blocks and k.refuses else "recorded") for k in found]
@@ -123,7 +125,10 @@ async def _search(
     if req.include_answer and not policy.allow_answers:
         raise OperationError(403, f"key '{policy.name}' is not allowed to use include_answer")
     domains = [*req.include_domains, *req.exclude_domains]  # sent to the search engine too
-    refusals = [leak_refusal(policy, "query", req.query), leak_refusal(policy, "domains", *domains)]
+    refusals = [
+        await leak_refusal(policy, "query", req.query),
+        await leak_refusal(policy, "domains", *domains),
+    ]
     if reason := next(filter(None, refusals), None):
         raise OperationError(403, reason)
     req = scope_search(req, policy)
@@ -158,8 +163,10 @@ async def run_extract(
 ) -> ExtractResponse:
     requested = [req.urls] if isinstance(req.urls, str) else req.urls
     async with audited(
-        service.audit, "extract", policy.name, **key_id(policy), urls=requested
+        service.audit, "extract", policy.name, **key_id(policy), urls=requested[:MAX_URLS]
     ) as record:
+        if len(requested) > MAX_URLS:  # refused, so there's no need to list them all
+            record["urls_left_out"] = len(requested) - MAX_URLS
         resp = await _extract(service, req, policy, requested)
         record.update(
             results=[returned(r.url, r.raw_content) for r in resp.results],
@@ -172,12 +179,12 @@ async def _extract(
     service: SearchService, req: ExtractRequest, policy: Policy, urls: list[str]
 ) -> ExtractResponse:
     start = time.perf_counter()
-    if not urls or len(urls) > 20:
-        raise OperationError(400, "provide between 1 and 20 urls")
+    if not urls or len(urls) > MAX_URLS:
+        raise OperationError(400, f"provide between 1 and {MAX_URLS} urls")
     admit(service, policy, "extract")
 
     async def one(url: str) -> ExtractResult | FailedResult:
-        if reason := leak_refusal(policy, "url", url):
+        if reason := await leak_refusal(policy, "url", url):
             return FailedResult(url=url, error=reason)
         if not policy.allows_url(url):
             return FailedResult(url=url, error=BLOCKED)
@@ -206,11 +213,11 @@ async def _extract(
     )
 
 
-def scope_traversal(
+async def scope_traversal(
     service: SearchService, settings: Settings, req: MapRequest, policy: Policy, endpoint: str
 ) -> None:
     admit(service, policy, endpoint)
-    if reason := leak_refusal(policy, "url", req.url):
+    if reason := await leak_refusal(policy, "url", req.url):
         raise OperationError(403, reason)
     try:
         start_url = normalize_start_url(req.url)
@@ -238,7 +245,7 @@ async def _crawl(
     service: SearchService, settings: Settings, req: CrawlRequest, policy: Policy
 ) -> CrawlResponse:
     start = time.perf_counter()
-    scope_traversal(service, settings, req, policy, "crawl")
+    await scope_traversal(service, settings, req, policy, "crawl")
     try:
         base_url, _, docs = await traverse(
             req,
@@ -276,7 +283,7 @@ async def _map(
     service: SearchService, settings: Settings, req: MapRequest, policy: Policy
 ) -> MapResponse:
     start = time.perf_counter()
-    scope_traversal(service, settings, req, policy, "map")
+    await scope_traversal(service, settings, req, policy, "map")
     try:
         base_url, urls, _ = await traverse(
             req, service.fetcher, fetch_leaves=False, allow=policy.allows_url

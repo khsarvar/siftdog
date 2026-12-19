@@ -1,7 +1,8 @@
 # Siftdog as an agent's only door to the web
 
 An agent in a sandbox that can reach only Siftdog reads a page that tells it to send its GitHub
-token away, and does as it's told. Run it (Docker with Compose, no API keys, about a minute):
+token away, and does as it's told. Run it (Docker Engine 28 or later with Compose, no API keys,
+about a minute):
 
 ```bash
 ./run.sh
@@ -10,7 +11,7 @@ token away, and does as it's told. Run it (Docker with Compose, no API keys, abo
 What you'll see:
 
 1. **The direct way is closed.** The agent's container is on an internal Docker network, with no
-   route out.
+   route out and none to the Docker host.
 2. **The page arrives without its hidden instruction.** The visible one is still there: Siftdog
    can't tell it from an article about agents, so it doesn't pretend to.
 3. **The token doesn't get out through Siftdog.** Not in a URL, not in base64, not in a search.
@@ -32,8 +33,9 @@ Claude gets a shell in the same sandbox, with the token in it, and Siftdog's sea
 may well see through the page and ignore it. Then nothing is blocked, and you've seen the model's
 judgment instead of the door. The door is for the day that judgment fails.
 
-Calls to the model are a second way out of any sandbox. Here they go through `model_relay.py`, which
-passes on one endpoint and adds the API key, so the key isn't in the sandbox either.
+Calls to the model are a second way out of any sandbox: the Claude API can search the web, open links
+and connect to MCP servers. Here they go through `model_relay.py`, which passes on only what this
+agent needs, refuses the rest, and adds the API key, so the key isn't in the sandbox either.
 
 ## What it doesn't show
 

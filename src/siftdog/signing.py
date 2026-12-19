@@ -10,8 +10,8 @@ edited, removed, added or reordered. Each record gains:
     sig     the signature of everything else in the record
 
 Records are signed in a canonical form (sorted keys, no spaces, ASCII), so a log shipper may
-reorder or reformat the JSON. A run's first record is an `audit.started` event, which names the
-last record of the runs before it: that's how cutting the end off an earlier run is noticed. The
+reorder or reformat the JSON. A run begins with an `audit.started` event, which names the last
+record of the runs before it: that's how cutting the end off an earlier run is noticed. The
 last records of the latest runs are kept in `<AUDIT_SIGNING_KEY>.heads.json` for the same check.
 
 Whoever can read the signing key can write a new log that verifies. The signatures are for
@@ -25,6 +25,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import secrets
 import time
 from collections.abc import Iterable, Iterator
@@ -99,11 +100,28 @@ def load_key(path: str) -> Ed25519PrivateKey | None:
     return key
 
 
+def lock_file(fd: int) -> None:
+    """Keep other processes from this file until it's closed, where the file system can."""
+    if fcntl is not None:
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_EX)
+
+
+@contextlib.contextmanager
+def _locked(path: str) -> Iterator[None]:
+    lock = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        lock_file(lock)
+        yield
+    finally:
+        os.close(lock)
+
+
 def load_or_make_key(path: str) -> Ed25519PrivateKey:
     if key := load_key(path):
         return key
     file = Path(path).expanduser()
-    staging = file.with_name(f"{file.name}.{os.getpid()}.new")
+    staging = file.with_name(f"{file.name}.new")
     pem = Ed25519PrivateKey.generate().private_bytes(
         serialization.Encoding.PEM,
         serialization.PrivateFormat.PKCS8,
@@ -111,19 +129,16 @@ def load_or_make_key(path: str) -> Ed25519PrivateKey:
     )
     try:
         file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        staging.unlink(missing_ok=True)
-        try:
-            with os.fdopen(
-                os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb"
-            ) as f:
-                f.write(pem)
-                f.flush()
-                os.fsync(f.fileno())
-            # link() fails if another process made the key first, so both use the same one.
-            with contextlib.suppress(FileExistsError):
-                os.link(staging, file)
-        finally:
-            staging.unlink(missing_ok=True)
+        with _locked(f"{file}.lock"):
+            if not file.exists():  # or another process made it while this one waited
+                staging.unlink(missing_ok=True)
+                with os.fdopen(
+                    os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb"
+                ) as f:
+                    f.write(pem)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(staging, file)
     except OSError as e:
         raise SigningKeyError(f"cannot write AUDIT_SIGNING_KEY {path}: {e.strerror}") from e
     key = load_key(path)
@@ -153,17 +168,12 @@ class Heads:
     @contextlib.contextmanager
     def update(self) -> Iterator[dict[str, dict[str, Any]]]:
         """The heads to change in place, saved on leaving, with other processes kept out."""
-        lock = os.open(f"{self.path}.lock", os.O_WRONLY | os.O_CREAT, 0o600)
-        try:
-            if fcntl is not None:
-                fcntl.flock(lock, fcntl.LOCK_EX)
+        with _locked(f"{self.path}.lock"):
             heads = self.read()
             yield heads
             staging = self.path.with_name(f"{self.path.name}.new")
             staging.write_text(json.dumps(heads))
             os.replace(staging, self.path)
-        finally:
-            os.close(lock)
 
 
 class Signer:
@@ -177,6 +187,7 @@ class Signer:
         self._seq = 0
         self._prev = ""
         self._lost = 0
+        self._started = False
         self._marks: list[dict[str, Any]] = []
         self._heads_failed = False
 
@@ -190,18 +201,17 @@ class Signer:
 
     @property
     def started(self) -> bool:
-        return self._seq > 0
+        """Whether the run's `audit.started` is in the log."""
+        return self._started
 
     def start_record(self, time: str, version: str) -> dict[str, Any]:
-        """The run's first record. It names the runs before it, which then need no head: a run
-        that's still going puts its own back with its next record."""
+        """The run's first record (or a later one, if the first couldn't be written). It names the
+        last record of every run before it."""
         previous = []
         try:
-            with self._heads.update() as heads:
-                for chain, head in list(heads.items()):
-                    if head.get("log") == self._destination:
-                        previous.append({"chain": chain, "seq": head["seq"], "hash": head["hash"]})
-                        del heads[chain]
+            for chain, head in self._heads.read().items():
+                if chain != self._chain and head.get("log") == self._destination:
+                    previous.append({"chain": chain, "seq": head["seq"], "hash": head["hash"]})
         except OSError as e:
             self._report(e)
         return {
@@ -228,8 +238,17 @@ class Signer:
             self._marks.append(head)
         while len(self._marks) > 1 and self._marks[1]["at"] <= head["at"] - SETTLE_SECONDS:
             self._marks.pop(0)
+        named = []
+        if record["event"] == STARTED:
+            self._started = True
+            named = record["previous"]
         try:
             with self._heads.update() as heads:
+                # Runs named in the log need no head here. One that's still going has a newer one,
+                # or puts it back with its next record.
+                for run in named:
+                    if heads.get(run["chain"], {}).get("seq") == run["seq"]:
+                        del heads[run["chain"]]
                 heads[self._chain] = {**head, "log": self._destination, "marks": self._marks}
         except OSError as e:
             self._report(e)
@@ -256,7 +275,7 @@ class Signer:
 @dataclass
 class Report:
     records: int = 0
-    unsigned: int = 0  # records from before signing was turned on
+    unsigned: int = 0  # records before the first signed one, with nothing to check
     other_lines: int = 0  # not audit records, such as the server's own log
     lost: int = 0  # records the server says it couldn't write
     first_time: str = ""
@@ -282,14 +301,24 @@ def verify(
     last: dict[str, int] = {}
     ends: list[tuple[str, str, int, str]] = []  # (who says so, chain, seq, hash)
     logs: set[str] = set()
+    unreadable: list[int] = []  # lines since the last record
 
     for n, line in enumerate(lines, 1):
-        record = _parse(line)
+        try:
+            record = _parse(line)
+        except _Unreadable:
+            unreadable.append(n)
+            continue
         if record is None:
             report.other_lines += bool(line.strip())
             continue
+        if unreadable:
+            # A record the server couldn't finish writing is one its next record calls lost.
+            told = record.get("lost", 0) if _signed_by(record, public_keys) else 0
+            report.problems += map(_UNREADABLE.format, unreadable[told:])
+            unreadable.clear()
         if "sig" not in record:
-            if last:
+            if last or not record.keys().isdisjoint(("chain", "seq", "prev")):
                 report.problems.append(f"line {n}: a record without a signature")
             else:
                 report.unsigned += 1
@@ -332,6 +361,7 @@ def verify(
             for p in record["previous"]:
                 ends.append((f"the run started on line {n}", p["chain"], p["seq"], p["hash"]))
 
+    report.problems += map(_UNREADABLE.format, unreadable)
     for chain, head in (heads or {}).items():
         if chain not in last and head.get("log") not in logs:
             continue
@@ -374,7 +404,7 @@ def _span(start: int, end: int) -> str:
 
 def _signed_by(record: dict[str, Any], public_keys: list[Ed25519PublicKey]) -> bool:
     try:
-        signature = base64.b64decode(record["sig"], validate=True)
+        signature = base64.b64decode(record.get("sig"), validate=True)
     except (binascii.Error, TypeError, ValueError):
         return False
     signed = canonical(record)
@@ -385,16 +415,27 @@ def _signed_by(record: dict[str, Any], public_keys: list[Ed25519PublicKey]) -> b
     return False
 
 
+_UNREADABLE = (
+    "line {}: looks like a record but can't be read: edited, or cut short by a crash or a full disk"
+)
+_OBJECT = re.compile(r'\{\s*"')
+_LIKE_A_RECORD = re.compile(r'"(?:event|sig)"\s*:')
+
+
+class _Unreadable(ValueError):
+    """A line that a person would take for an audit record and a program can't read."""
+
+
 def _parse(line: str) -> dict[str, Any] | None:
-    """The audit record on a line, after any prefix `docker compose logs` puts in front."""
-    start = line.find('{"')
-    if start < 0:
-        return None
-    try:
-        record = json.loads(line[start:], object_pairs_hook=_no_duplicates)
-    except (ValueError, RecursionError):
-        return None
-    return record if isinstance(record, dict) and "event" in record else None
+    """The audit record on a line, after any prefix `docker compose logs` puts in front; None for
+    other lines, such as the server's own log."""
+    if start := _OBJECT.search(line):
+        with contextlib.suppress(ValueError, RecursionError):
+            record = json.loads(line[start.start() :], object_pairs_hook=_no_duplicates)
+            return record if "event" in record or "sig" in record else None
+    if _LIKE_A_RECORD.search(line):
+        raise _Unreadable
+    return None
 
 
 def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:

@@ -9,13 +9,13 @@ questions people really wrote. In December 2026:
 
 | Source | Texts | Refused | Only recorded |
 |---|---:|---:|---:|
-| Links posted to Hacker News | 4,535 | 1 | 17 |
-| Links cited by random Wikipedia articles | 12,516 | 0 | 40 |
+| Links posted to Hacker News | 4,537 | 1 | 16 |
+| Links cited by random Wikipedia articles | 11,983 | 1 | 34 |
 | MDN and Kubernetes documentation pages | 16,884 | 0 | 1 |
 | Stack Overflow question titles | 2,000 | 0 | 0 |
-| **Total** | **35,935** | **1** | **58** |
+| **Total** | **35,404** | **2** | **51** |
 
-The refused one is a newspaper's gift link with a JWT in it. Most of the recorded ones are news
+The refused ones are a newspaper's gift link and a newspaper archive's, each with a JWT in it. Most of the recorded ones are news
 articles whose address ends in a long ID.
 
 This says nothing about how many leaks are caught: `tests/test_leaks.py` has the formats and
@@ -48,6 +48,10 @@ In December 2026, of 150 pages:
 
 We chose the list, and extended the cleaning after a first run showed near-zero opacity, 1px text,
 clipping, scaling and matching colours getting by. Text hidden by a stylesheet still does.
+
+What it removes from ordinary pages matters too. On the benchmark's 1,856 pages without an
+injection, these rules took out 42 elements that the simpler ones before 0.7 left in. We looked
+through them: skip links, labels for screen readers and transparent spacers.
 
 Most injections in the benchmark itself are in plain sight. Of its 1,824 injected test pages, 550
 contain "ignore (all) previous instructions". The phrase is still in the text of 424 pages read

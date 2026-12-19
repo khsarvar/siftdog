@@ -110,8 +110,11 @@ docker exec siftdog siftdog keys create my-agent     # prints the agent's key, o
 ```
 
 The volume keeps the keys' hashes and the audit log's signing key for the next container. If you
-mount a folder instead, make it writable for user ID 10001, which the server runs as. `/extract`, `/crawl` and `/map` work
-on their own. For `/search`, either point it at a SearXNG
+mount a folder instead, make it writable for user ID 10001, which the server runs as (until 0.5 it
+was root). The same goes for the folder of a log file (`AUDIT_LOG`): a server that can't write its
+log doesn't start.
+
+`/extract`, `/crawl` and `/map` work on their own. For `/search`, either point it at a SearXNG
 instance with the JSON format enabled (`-e SEARXNG_URL=http://your-searxng:8080`) or use a
 search API key (`-e SEARCH_PROVIDERS=brave -e BRAVE_API_KEY=...`). Images are published for
 `linux/amd64` and `linux/arm64`, tagged `latest` and by version (`0.7.0`, `0.7`).
@@ -149,14 +152,21 @@ services:
 networks:
   agents:
     internal: true                      # no route out of this network
+    driver_opts:                        # nor to the Docker host itself (Docker Engine 28 or later)
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+      com.docker.network.bridge.gateway_mode_ipv6: isolated
 ```
+
+Without those two options the agent could still reach any service the Docker host listens on.
 
 [docs/sandboxes.md](docs/sandboxes.md) has the settings for Claude Code, Docker Sandboxes, E2B, Vercel
 Sandbox, Cloudflare and the GitHub Copilot agent.
 
-Two things still leave the sandbox. If the agent calls a hosted model from inside, give it a route
-to that API too, or to an LLM gateway on the same network. And search queries go to your search
-provider, after the leak checks and on the record.
+Two things still leave the sandbox. Search queries go to your search provider, after the leak
+checks and on the record. And if the agent calls a hosted model from inside, it needs a way to that
+API, which can open addresses itself (web search and fetch tools, MCP servers, images given as
+links). Put a gateway in between that refuses those, like the demo's
+[`model_relay.py`](examples/only-door/model_relay.py).
 
 ## Give each agent its own rules
 
@@ -404,8 +414,8 @@ use your server, so it only starts without keys on `127.0.0.1` (the default for 
 over stdio (`siftdog mcp`). Elsewhere, set `KEY_STORE` to a file path and make a key for each
 agent with `siftdog keys create <agent-name>`; clients send theirs as
 `Authorization: Bearer <key>`. With `KEY_STORE` set the server starts before any key exists and
-refuses every request until one does. The Docker image sets `KEY_STORE=/data/keys.json`, so
-Docker never refuses to start. Keys you make yourself still work in `API_KEYS`. If a proxy in
+refuses every request until one does. The Docker image sets `KEY_STORE=/data/keys.json`, so it
+starts without keys too. Keys you make yourself still work in `API_KEYS`. If a proxy in
 front of Siftdog already authenticates every request, `ALLOW_NO_AUTH=true` lets it start without
 keys.
 
@@ -531,12 +541,14 @@ that needs the open web, so Siftdog checks what the agent asks it to send, befor
 leaves, DNS lookups included: search queries, `include_domains` / `exclude_domains`, and the
 URLs given to `/extract`, `/crawl` and `/map`.
 
-- **Known credential formats are refused**: GitHub, GitLab, AWS, Google, Slack, Stripe, OpenAI,
-  Anthropic, Hugging Face, npm, PyPI, SendGrid, DigitalOcean and Tavily keys, private keys, JWTs
-  and Siftdog's own keys. They are found as written, under up to three layers of percent-,
-  base64-, base32- or hex-encoding, and split over the labels of a hostname. The request gets
-  `403` (a URL in `/extract`'s list goes to `failed_results`). Set `leak_checks = "record"` in
-  the [policy](#per-key-policy) to let an agent through and only record it.
+- **Known credential formats are refused**: GitHub, GitLab, Google, Slack, Stripe, OpenAI,
+  Anthropic, Hugging Face, npm, PyPI, SendGrid, DigitalOcean and Tavily keys, AWS key IDs (not the
+  secret access key, which has no format to go by), private keys, JWTs and Siftdog's own keys. They
+  are found as written, under up to three layers of percent-, base64-, base32- or hex-encoding,
+  broken up by line breaks, and split over the labels of a hostname. The request gets `403` (a URL
+  in `/extract`'s list goes to `failed_results`). Set `leak_checks = "record"` in the
+  [policy](#per-key-policy) to let an agent through and only record it.
+- **Text over 16,384 characters is refused too**, as too long to check.
 - **Rules of thumb are only recorded**: text hidden in an encoding, long random-looking strings,
   a password in a URL. Ordinary links have these too.
 - **The audit record says what was found, never the secret**: `leaks` lists the kind, where it
@@ -545,13 +557,13 @@ URLs given to `/extract`, `/crawl` and `/map`.
 - **Redirects are recorded, not refused**: the site chose that address, and signed download links
   look like credentials.
 
-On 35,935 real links and questions (Hacker News, Wikipedia citations, MDN and Kubernetes docs,
-Stack Overflow titles), one would have been refused, a news link with an access token in it, and
-58 recorded: see [`evals/`](evals/README.md).
+On 35,404 real links and questions (Hacker News, Wikipedia citations, MDN and Kubernetes docs,
+Stack Overflow titles), two would have been refused, both news links with an access token in them,
+and 51 recorded: see [`evals/`](evals/README.md).
 
 Limits: this stops the common tricks, not a determined attacker. A secret that is encrypted,
 split over several requests or spelled out in words gets through, and so does one whose format
-isn't listed, such as a plain password or a customer's name. Keep secrets the agent doesn't need
+isn't listed, such as a plain password, an AWS secret access key or a customer's name. Keep secrets the agent doesn't need
 out of its reach, and limit its domains where you can.
 
 ## Audit log
@@ -594,8 +606,9 @@ is on by default and writes to stdout; set `AUDIT_LOG` to a file path to write t
   (`added`, `removed`, and `changed` for a new expiry).
 - With the default, stdout carries only audit records (the server's own log and the access
   log go to stderr), so a log shipper can read it as JSON lines, e.g. from `docker logs`.
-- A file is reopened for each record, so logrotate works without restarting. A failed write
-  is reported in the server log and doesn't fail the request.
+- A file is reopened for each record, so logrotate works without restarting. The server doesn't
+  start if it can't write the log; a write that fails later, on a full disk for example, is
+  reported in the server log and doesn't fail the request.
 - `siftdog mcp` (stdio) writes stdout records to stderr instead, since stdout carries the MCP
   protocol.
 
@@ -610,10 +623,12 @@ docker compose logs --no-log-prefix api | docker compose exec -T api siftdog aud
 siftdog audit verify audit.jsonl.1 audit.jsonl        # files, oldest first
 ```
 
-It reports records that were edited, removed, added or reordered, and exits with `1` if there are
-any. To let someone else check a copy, give them the output of `siftdog audit public-key` for
+It reports records that were edited, removed, added, reordered or can't be read, and exits with
+`1` if there are any. To let someone else check a copy, give them the output of `siftdog audit public-key` for
 `siftdog audit verify --public-key`. `--partial` accepts a log that begins partway, such as one
 day's records, or after a container was recreated (Docker deletes the old container's log).
+`--allow-unsigned` accepts records without a signature at the start, from before signing was on:
+nothing shows who wrote those.
 
 - Records gain `chain` (one run of the server), `seq`, `prev` (the SHA-256 of the record before)
   and `sig`. A run starts with an `audit.started` record naming where the earlier runs ended.
@@ -663,7 +678,8 @@ in 25 ways: 23 of them never got it through, and the two that use a stylesheet m
 
 Limits: styles from stylesheets (`class="hidden"`), text coloured like the background of another
 element and content changed by JavaScript aren't detected, and neither is an instruction in plain
-sight. This narrows the attack surface; agents should
+sight. Text is kept where a style is also how pages show things: boxes a carousel has moved a few
+thousand pixels, or white text over a picture. This narrows the attack surface; agents should
 still treat fetched text as untrusted data, not instructions.
 
 ## Configuration

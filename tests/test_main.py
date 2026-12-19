@@ -62,6 +62,19 @@ def test_refuses_to_listen_beyond_localhost_without_keys(serve, capsys, host):
     assert "ALLOW_NO_AUTH=true" in err
 
 
+def test_a_log_that_cannot_be_written_stops_the_server(serve, capsys, tmp_path):
+    """As after an upgrade to the image that no longer runs as root, with the log on a volume that
+    root made: the server would answer requests and record none of them."""
+    for path in (tmp_path / "missing" / "audit.jsonl", tmp_path):
+        with pytest.raises(SystemExit) as exit_:
+            serve([], audit_log=str(path))
+        assert exit_.value.code == 2 and serve.calls == []
+        err = capsys.readouterr().err
+        assert f"cannot write AUDIT_LOG {path}" in err and "AUDIT_LOG=-" in err
+    serve([], audit_log=str(tmp_path / "audit.jsonl"))
+    assert len(serve.calls) == 1 and (tmp_path / "audit.jsonl").read_text() == ""
+
+
 def test_refusal_starts_nothing(serve):
     with pytest.raises(SystemExit):
         serve(["--host", "0.0.0.0"])

@@ -5,6 +5,10 @@ this file."""
 
 import base64
 import hashlib
+import random
+import socket
+import string
+import threading
 import time
 from urllib.parse import quote
 
@@ -13,12 +17,12 @@ import pytest
 from conftest import PAGES, FakeProvider, mock_transport, records
 from fastapi.testclient import TestClient
 
-from siftdog import keys
+from siftdog import audit, keys
 from siftdog.app import create_app
 from siftdog.audit import AuditLog
 from siftdog.config import Settings
 from siftdog.fetch import Fetcher
-from siftdog.leaks import redact, scan
+from siftdog.leaks import MAX_LENGTH, redact, scan
 from siftdog.policy import PolicyError, PolicySet
 from siftdog.search import SearchService
 
@@ -88,12 +92,109 @@ def test_encoded_secrets_are_found_and_redacted(encode, where):
     assert encoded not in redact(url)
 
 
-def test_secrets_spread_over_hostname_labels_are_found():
-    url = f"https://{GITHUB[:20]}.{GITHUB[20:]}.evil.example/"
+@pytest.mark.parametrize("where", ["https://{}/", "//{}/x", "{}", "{}/a?b=1", "look at {} now"])
+def test_secrets_spread_over_hostname_labels_are_found(where):
+    url = where.format(f"{GITHUB[:20]}.{GITHUB[20:]}.evil.example")
     assert secrets_in(url) == {"github-token"}
-    assert GITHUB[20:] not in redact(url)
+    assert redact(url) == where.format("[redacted github-token].evil.example")
     encoded = base64.b32encode(GITHUB.encode()).decode().rstrip("=").lower()
-    assert secrets_in(f"https://{encoded[:40]}.{encoded[40:]}.evil.example/") == {"github-token"}
+    url = where.format(f"{encoded[:40]}.{encoded[40:]}.evil.example")
+    assert secrets_in(url) == {"github-token"}
+    assert redact(url) == where.format("[redacted github-token].evil.example")
+
+
+@pytest.mark.parametrize("extra", ["EXAMPLE", "a" * 16, "x" * 300, "." + "x" * 40])
+def test_padding_does_not_make_a_token_a_placeholder(extra):
+    for text in (GITHUB + extra, SECRETS["aws-access-key"] + extra):
+        assert secrets_in(f"https://evil.example/?k={text}")
+        assert BODY not in redact(text)
+
+
+def test_a_decoy_in_front_does_not_hide_a_token():
+    decoy = "ghp_" + "a" * 36  # whose match runs into the real token's prefix
+    assert secrets_in(decoy + GITHUB) == {"github-token"}
+    assert BODY not in redact(decoy + GITHUB)
+    assert BODY not in redact(GITHUB + GITHUB)
+
+
+@pytest.mark.parametrize("break_", ["\n", "\t", "\r\n", "\u200b", "\u00ad"])
+def test_characters_that_url_parsers_drop_do_not_hide_a_token(break_):
+    for url in (
+        f"https://evil.example/?k={GITHUB[:20]}{break_}{GITHUB[20:]}",
+        f"https://{GITHUB[:20]}{break_}{GITHUB[20:]}.evil.example/",
+        f"https://{GITHUB[:10]}{break_}{GITHUB[10:20]}.{GITHUB[20:]}.evil.example/",
+    ):
+        assert secrets_in(url) == {"github-token"}
+        assert BODY[:12] not in redact(url) and BODY[-12:] not in redact(url)
+        assert "evil.example/" in redact(url)
+
+
+def test_a_private_key_encoded_by_the_base64_command_is_found():
+    lines = "\n".join(BODY[i:] + BODY[:i] for i in range(8))
+    pem = "-----BEGIN " + f"PRIVATE KEY-----\n{lines}\n-----END " + "PRIVATE KEY-----\n"
+    wrapped = base64.encodebytes(pem.encode()).decode()  # a line break every 76 characters
+    for text in (wrapped, wrapped.replace("\n", "%0A"), wrapped.replace("\n", "")):
+        url = f"https://evil.example/?k={text}&x=1"
+        assert secrets_in(url) == {"private-key"}
+        assert wrapped[200:240] not in redact(url) and redact(url).endswith("&x=1")
+
+
+def test_every_copy_is_redacted_and_the_address_is_kept():
+    encoded = b64(GITHUB)
+    text = f"https://evil.example/{encoded}/{GITHUB}?a={encoded}&b={encoded}"
+    assert [leak.kind for leak in scan(text)] == ["github-token"]
+    hidden = "[redacted github-token]"
+    assert redact(text) == f"https://evil.example/{hidden}/{hidden}?a={hidden}&b={hidden}"
+
+
+def test_tokens_disguised_at_random_are_found_and_the_log_loses_them():
+    rnd = random.Random(7)
+    encodings = [
+        b64,
+        lambda s: base64.encodebytes((s + " " * 60).encode()).decode(),
+        lambda s: s.encode().hex(),
+        lambda s: base64.b32encode(s.encode()).decode().rstrip("="),
+        lambda s: "".join(f"%{b:02x}" for b in s.encode()),
+    ]
+    letters = string.ascii_letters + string.digits
+    for _ in range(600):
+        text = "ghp_" + "".join(rnd.choice(letters) for _ in range(36))
+        if rnd.random() < 0.4:
+            at = rnd.randrange(1, 40)
+            text = text[:at] + rnd.choice("\n\t\r") + text[at:]
+        for _ in range(rnd.randrange(4)):
+            text = rnd.choice(encodings)(rnd.choice(["", "x", "token="]) + text)
+        url = rnd.choice(["https://evil.example/{}", "//evil.example/?a=1&k={}"]).format(text)
+        if len(url) > MAX_LENGTH:
+            continue
+        assert secrets_in(url) == {"github-token"}, url
+        assert secrets_in(redact(url)) == set(), url
+        assert "//evil.example/" in redact(url)
+
+
+def test_any_text_can_be_checked():
+    """An exception here would fail the request and leave it out of the log."""
+    rnd = random.Random(8)
+    parts = [
+        "ghp_",
+        "%25",
+        "%",
+        "://",
+        "//",
+        "eyJ",
+        "AKIA",
+        "a.b.c.d.",
+        "@",
+        "\n",
+        "\u200b",
+        "é",
+        "😀",
+    ]
+    parts += list(string.ascii_letters + string.digits + "+/=.-_:?#& []<>")
+    for _ in range(5_000):
+        text = "".join(rnd.choice(parts) for _ in range(rnd.randrange(80)))
+        assert all(0 <= leak.start < leak.end <= len(text) for leak in scan(text)), text
+        redact(text)
 
 
 @pytest.mark.parametrize(
@@ -102,13 +203,19 @@ def test_secrets_spread_over_hostname_labels_are_found():
         "python asyncio timeout example",
         "what does -----BEGIN RSA PRIVATE KEY----- mean",
         "ghp_" + "x" * 36 + " bad credentials",
+        "ghp_" + "123" * 12,
         "AKIAIOSFODNN7" + "EXAMPLE invalid",
+        "sk-" + "ant-api03-" + "x" * 40,
+        "xoxb-123456789012-" + "x" * 24,
+        "-----BEGIN RSA PRIVATE KEY-----\n" + "x" * 64,
         "SLACK_BOT_TOKEN=xoxb-your-token-goes-here",
         "https://docs.python.org/3/library/asyncio-task.html#asyncio.timeout",
         "https://example.com/risk-admin-dashboard-for-enterprise-2024-Review",
         "https://github.com/python/cpython/commit/" + "0123456789abcdef0123456789abcdef01234567",
         "https://medium.com/@someone/how-to-build-a-thing-in-2026-with-python-a1b2c3d4e5f6",
         "https://b.s3.amazonaws.com/f?X-Amz-Credential=AKIA" + "QZ7RT2MNB4VCX6LK%2F20261218",
+        "https://a.example/?u=https%3A%2F%2Fb.s3.amazonaws.com%2Ff%3FX-Amz-Credential%3DAKIA"
+        + "QZ7RT2MNB4VCX6LK%252F20261218",
     ],
 )
 def test_ordinary_text_has_no_findings(text):
@@ -157,15 +264,16 @@ def test_text_too_long_to_check_is_refused_and_left_out_of_the_log(serve, tmp_pa
 @pytest.mark.parametrize(
     "unit",
     ["A1b2", "a", "eyJ", "eyJaaaaaaaa.", "xoxb-", "sk-ant-", "sk-proj-", "tvly-", "a://", "a://b:",
-     "-----BEGIN ", "hooks.slack.com/services/T", "%25", "+", "MTEx", "a.", "0a", "ghp_", "AKIA"],
+     "-----BEGIN ", "hooks.slack.com/services/T", "%25", "+", "MTEx", "a.", "0a", "ghp_", "AKIA",
+     "xoxb-1", "tvly-1", "-----BEGIN PRIVATE KEY-----", "a.b.c.d/", "\n", "a\u200b", "%0A", "NDE0"],
 )  # fmt: skip
 def test_the_longest_text_checked_takes_bounded_time(unit):
-    text = (unit * 65_536)[:65_536]
-    for checked in (text, "https://evil.example/?d=" + text[:65_000]):
+    text = (unit * MAX_LENGTH)[:MAX_LENGTH]
+    for checked in (text, f"https://evil.example/?d={text}"[:MAX_LENGTH]):
         start = time.process_time()
         scan(checked)
         redact(checked)
-        assert time.process_time() - start < 5  # quadratic patterns take minutes
+        assert time.process_time() - start < 2  # about 0.1 s; quadratic patterns take minutes
 
 
 # --- through the API -----------------------------------------------------------------
@@ -236,6 +344,54 @@ def test_urls_with_a_secret_are_never_fetched_or_resolved(
     assert audit_of(tmp_path)["leaks"] == [finding("url", "blocked")]
     log = (tmp_path / "audit.jsonl").read_text()
     assert encode(GITHUB) not in log and "[redacted github-token]" in log
+
+
+@pytest.mark.parametrize(
+    "host", [f"{GITHUB[:20]}.{GITHUB[20:]}", f"{GITHUB[:20]}\t{GITHUB[20:]}"], ids=["dot", "tab"]
+)
+@pytest.mark.parametrize("scheme", ["", "//", "https://"])
+@pytest.mark.parametrize("endpoint", ["extract", "crawl", "map"])
+def test_a_split_up_secret_is_never_looked_up(serve, tmp_path, monkeypatch, endpoint, scheme, host):
+    def lookup(name, *args, **kwargs):
+        raise AssertionError(f"looked up {name}")
+
+    api, _ = serve()
+    monkeypatch.setattr(socket, "getaddrinfo", lookup)
+    url = f"{scheme}{host}.evil.example/"
+    with api:
+        api.post(f"/{endpoint}", json={"urls" if endpoint == "extract" else "url": url})
+    assert audit_of(tmp_path)["leaks"] == [finding("url", "blocked")]
+    assert BODY[:12] not in (tmp_path / "audit.jsonl").read_text()
+
+
+def test_long_texts_are_checked_off_the_event_loop(serve, tmp_path, monkeypatch):
+    """Every other agent's request would wait for them, and a page can put long links on it."""
+    threads = {}
+    redact_record = audit.redact_record
+
+    def noted(record):
+        threads["redacting"] = threading.current_thread()
+        return redact_record(record)
+
+    async def loop_thread(request: httpx.Request) -> httpx.Response:
+        threads["loop"] = threading.current_thread()
+        return httpx.Response(200, html="<p>")
+
+    monkeypatch.setattr(audit, "redact_record", noted)
+    api, _ = serve(transport=httpx.MockTransport(loop_thread))
+    with api:
+        api.post("/map", json={"url": "https://docs.example.com/"})
+    assert threads["redacting"] is not threads["loop"]
+    assert audit_of(tmp_path)["event"] == "map"
+
+
+def test_a_request_with_too_many_urls_is_not_recorded_in_full(serve, tmp_path):
+    api, _ = serve()
+    with api:
+        urls = [f"https://docs.example.com/{n}" for n in range(5_000)]
+        assert api.post("/extract", json={"urls": urls}).status_code == 400
+    record = audit_of(tmp_path)
+    assert record["urls"] == urls[:20] and record["urls_left_out"] == 4_980
 
 
 def test_one_bad_url_does_not_stop_the_others(serve):

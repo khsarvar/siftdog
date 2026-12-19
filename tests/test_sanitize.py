@@ -235,6 +235,20 @@ def test_sanitize_setting_defaults_on():
         "color:#fff;background:#fff",
         "color:white; background-color: rgb(255,255,255)",
         "color:#fefefe;background:#fff no-repeat",
+        "opacity:0 ! important",
+        "position:absolute;left:-9999px !\timportant",
+        "text-indent:-99999999999999px",
+        "opacity:0.000000000000",
+        "left:-9999cm",
+        "left:-1000in",
+        "top:-9999vmax",
+        "left:-1000%",
+        "left:-1e5px",
+        "font-size:1%",
+        "margin-left:-9999px;padding:4px",
+        "transform:translate(0, -9999px)",
+        "transform:translate3d(-100000px,0,0)",
+        "height:0%;overflow:hidden",
     ],
 )
 def test_styles_that_hide_text(style):
@@ -267,6 +281,18 @@ def test_styles_that_hide_text(style):
         "color:#fff;background:#fff url(dark.jpg)",
         "color:#fff;background:linear-gradient(#fff, #000)",
         "color:transparent;background:linear-gradient(red,blue);-webkit-background-clip:text",
+        "height:1%;overflow:hidden",
+        "width:5%;overflow:hidden",
+        "padding-bottom:9999px;margin-bottom:-9999px",  # columns of equal height
+        "margin-left:-9999px;padding-left:9999px",  # a background as wide as the window
+        "margin:0 -1000px;padding:0 1000px",
+        "margin-left:-100%",  # the "holy grail" layout
+        "transform:translate3d(-1140px, 0px, 0px)",  # a carousel at its second slide
+        "transform:translateX(-100%)",
+        "width:11400px;transform:translate3d(-5700px,0,0)",
+        "left:-9999xyz",  # not a unit, so browsers ignore it
+        "color:#fff;background-color:#fff;background-image:url(hero.jpg)",
+        "color:#fff;background-image:linear-gradient(#123, #456);background-color:#fff",
     ],
 )
 def test_styles_that_do_not_hide_text(style):

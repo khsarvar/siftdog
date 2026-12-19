@@ -13,25 +13,33 @@ query text out of the records. With AUDIT_SIGNING_KEY, records are signed and li
 other, so later changes to the log show (see signing.py).
 
 The audit log is separate from the application log, which never contains queries or keys.
-A failed write is reported on the application log and does not fail the request.
+A log that can't be written stops the server from starting. A write that fails later is reported
+on the application log and does not fail the request.
 """
 
+import codecs
+import errno
 import hashlib
 import json
 import logging
+import os
+import stat
 import sys
 import threading
 import time
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
 from datetime import UTC, datetime
-from typing import Any
+from pathlib import Path
+from typing import Any, TextIO
+
+import anyio
 
 from . import __version__
 from .config import AUDIT_OFF
 from .leaks import redact_record
-from .signing import Signer
+from .signing import Signer, lock_file
 
 log = logging.getLogger(__name__)
 
@@ -80,6 +88,7 @@ class AuditLog:
         self.include_queries = include_queries
         self.signer = Signer.from_path(signing_key, self.destination) if signing_key else None
         self._lock = threading.Lock()
+        self._torn = False  # the stream's last line was cut short
 
     @classmethod
     def from_settings(cls, settings) -> "AuditLog | None":
@@ -90,6 +99,22 @@ class AuditLog:
     @property
     def destination(self) -> str:
         return {"-": "stdout", "stderr": "stderr"}.get(self.path, self.path)
+
+    def check(self) -> None:
+        """Raise OSError if the log can't be written. Called at startup: a server that only says
+        so in its own log, request after request, has no record of what its agents did."""
+        if self.path in ("-", "stderr"):
+            return
+        path = Path(self.path)
+        if path.is_file() or path.is_dir() or not path.exists():
+            with open(path, "ab"):
+                return
+        if not os.access(path, os.W_OK):  # a pipe or device, which opening could block on
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), self.path)
+
+    def record(self, record: dict[str, Any]) -> None:
+        """Write one operation's record, without the secrets in it."""
+        self.write(redact_record(record))
 
     def write(self, record: dict[str, Any]) -> None:
         with self._lock:
@@ -108,19 +133,63 @@ class AuditLog:
             signer.lost()
 
     def _write(self, record: dict[str, Any]) -> bool:
-        line = json.dumps(record, ensure_ascii=False, default=str) + "\n"
         try:
             if self.path in ("-", "stderr"):
-                stream = sys.stdout if self.path == "-" else sys.stderr
-                stream.write(line)
-                stream.flush()
+                self._to_stream(sys.stdout if self.path == "-" else sys.stderr, record)
             else:
-                with open(self.path, "a", encoding="utf-8") as f:
-                    f.write(line)
+                self._to_file(_line(record))
         except OSError as e:
             log.error("audit log write failed: %s", e.strerror or type(e).__name__)
             return False
         return True
+
+    def _to_stream(self, stream: TextIO, record: dict[str, Any]) -> None:
+        # Whoever verifies the log reads it as UTF-8; escapes are the same in every encoding.
+        utf8 = codecs.lookup(stream.encoding or "utf-8").name == "utf-8"
+        line = _line(record, escape=not utf8)
+        try:
+            fd = stream.fileno()
+        except (OSError, AttributeError):  # not a real file, e.g. replaced in a test
+            stream.write(line.decode())
+            stream.flush()
+            return
+        # Past the stream's own buffer, which would keep a line it couldn't write and send it
+        # later, after the log has moved on.
+        stream.flush()
+        written = _write_all(fd, b"\n" + line if self._torn else line)
+        self._torn = False
+        if written is not None:
+            self._torn = True
+            raise written
+
+    def _to_file(self, line: bytes) -> None:
+        """Append one whole line or nothing. A full disk can leave part of one, and the next
+        record would then continue that line, and neither could be read."""
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)
+        fd = os.open(self.path, flags, 0o666)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                if error := _write_all(fd, line):
+                    raise error
+                return
+            lock_file(fd)  # servers can share a log; freed when it's closed
+            size = os.fstat(fd).st_size
+            if size and not self._ends_with_a_line(size):  # killed while it wrote
+                line = b"\n" + line
+            if error := _write_all(fd, line):
+                with suppress(OSError):
+                    os.ftruncate(fd, size)
+                raise error
+        finally:
+            os.close(fd)
+
+    def _ends_with_a_line(self, size: int) -> bool:
+        try:
+            with open(self.path, "rb") as f:
+                f.seek(size - 1)
+                return f.read(1) == b"\n"
+        except OSError:  # may be written but not read
+            return True
 
     def refusal(
         self,
@@ -140,6 +209,26 @@ class AuditLog:
     def keys_event(self, event: str, **fields: Any) -> None:
         """`keys.loaded` or `keys.changed`: which keys the server accepts, never the keys."""
         self.write({"time": _now(), "event": event, **fields})
+
+
+def _line(record: dict[str, Any], escape: bool = False) -> bytes:
+    try:
+        return f"{json.dumps(record, ensure_ascii=escape, default=str)}\n".encode()
+    except UnicodeEncodeError:  # half of a surrogate pair, which UTF-8 has no bytes for
+        return _line(record, escape=True)
+
+
+def _write_all(fd: int, data: bytes) -> OSError | None:
+    """Write all of `data`. The error is returned, not raised, if only a part was written."""
+    left = memoryview(data)
+    while left:
+        try:
+            left = left[os.write(fd, left) :]
+        except OSError as e:
+            if len(left) == len(data):
+                raise
+            return e
+    return None
 
 
 def _now() -> str:
@@ -184,7 +273,10 @@ async def audited(
             record["leaks"] = leaks
         record["duration_ms"] = round((time.perf_counter() - start) * 1000)
         if audit is not None:
-            audit.write(redact_record(record))
+            # In a thread: a page can put long URLs in the record, which take time to check.
+            # Shielded, or a client that hangs up would leave no record of what it did.
+            with anyio.CancelScope(shield=True):
+                await anyio.to_thread.run_sync(audit.record, record)
 
 
 def returned(url: str, text: str, raw_text: str | None = None) -> dict[str, str]:

@@ -19,7 +19,9 @@ What this does, on by default (SANITIZE_CONTENT=false turns it off):
   injection contain them legitimately.
 
 Limits: styles from stylesheets (class="hidden", .sr-only) aren't evaluated, nor are text
-colours matching a background set on another element, or content changed by JavaScript.
+colours matching a background set on another element, or content changed by JavaScript. Where a
+style is also how pages show things (a box moved a few thousand pixels by a carousel, text over a
+picture), the text is kept.
 evals/cleaning.py measures what gets by. This narrows the attack
 surface; it doesn't make page text trustworthy. Agents should still treat fetched content as
 untrusted data, not instructions.
@@ -38,14 +40,22 @@ INVISIBLE = re.compile("[­᠎​-‏‪-‮⁠-⁤⁦-⁩﻿\U000e0000-\U000e00
 
 _COMMENT = re.compile(r"/\*.*?(?:\*/|\Z)", re.S)
 _ESCAPE = re.compile(r"\\([0-9a-f]{1,6})\s?|\\(.)", re.I)
-_NUMBER = re.compile(r"([+-]?(?:\d{1,9}(?:\.\d{0,9})?|\.\d{1,9}))\s*(px|pt|r?em|ex|ch|vw|vh|%)?")
-_FAR_AWAY = re.compile(r"translate(?:x|y|3d)?\([^)]{0,30}?-(?:\d{4}|999|\d{3}(?:r?em|vw|vh|%))")
+_IMPORTANT = re.compile(r"!\s*important")
+_NUMBER = re.compile(r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)([a-z]*|%)")
+_PIXELS = {  # of one unit, near enough to tell "nothing" and "far off the page" apart
+    "": 1, "px": 1, "pt": 1.33, "pc": 16, "in": 96, "cm": 37.8, "mm": 3.78, "q": 1,
+    **dict.fromkeys(("em", "rem", "ex", "rex", "ch", "rch", "cap", "rcap", "ic", "ric"), 16),
+    **dict.fromkeys(("lh", "rlh"), 20),
+    **{f"{size}v{side}": 10 for size in ("", "s", "l", "d") for side in "w h i b min max".split()},
+    **{f"cq{side}": 10 for side in "w h i b min max".split()},
+}  # fmt: skip
+_TRANSLATE = re.compile(r"translate(?:x|y|3d)?\(([^()]{0,200})\)")
+_PICTURE = re.compile(r"url\(|gradient\(|image|cross-fade\(|element\(|paint\(")
 _SCALED_TO_0 = re.compile(r"scale(?:x|y|3d)?\(\s*0(?:\.0{1,9})?\s*[,)]")
 _COLOUR = re.compile(r"#[0-9a-f]{3,8}\b|rgba?\([^)]{0,60}\)|\b(?:white|black|transparent)\b")
 _COLOUR_NAMES = {"white": "#ffffff", "black": "#000000", "transparent": "#00000000"}
-_OFFSETS = {"left", "right", "top", "bottom", "text-indent"} | {
-    f"margin-{side}" for side in ("left", "right", "top", "bottom")
-}
+# A negative margin on the other two sides pulls what follows closer and leaves the text in place.
+_OFFSETS = {"left", "right", "top", "bottom", "text-indent", "margin-left", "margin-top"}
 _SIZES = {"width", "height", "max-width", "max-height"}
 
 SUSPICIOUS = re.compile(
@@ -82,13 +92,26 @@ def clean_text(text: str) -> str:
     return INVISIBLE.sub("", text)
 
 
-def _length(value: str) -> float | None:
-    """A CSS length in pixels, near enough to tell "nothing" and "far off the page" apart."""
+def _length(value: str, percent: float | None = None) -> float | None:
+    """A CSS length in pixels, roughly; None for what isn't one. `percent` is how many pixels 1%
+    is: without it, percentages aren't lengths, being of a size that isn't known here."""
     if not (m := _NUMBER.fullmatch(value)):
         return None
-    return float(m[1]) * {"pt": 1.33, "%": 0.16, "vw": 10, "vh": 10}.get(
-        m[2], 16 if m[2] in ("em", "rem", "ex", "ch") else 1
-    )
+    number, pixels = float(m[1]), percent if m[2] == "%" else _PIXELS.get(m[2])
+    if pixels is None:
+        return 0 if m[2] == "%" and number == 0 else None
+    return number * pixels
+
+
+def _moved_away(transform: str) -> bool:
+    """Whether a translate() moves a box to where nobody looks. Carousels move theirs by a few
+    thousand pixels to show the next slide, so it takes more, or the customary -999 or -9999."""
+    for arguments in _TRANSLATE.findall(transform):
+        for value in map(str.strip, arguments.split(",")):
+            if (length := _length(value, percent=1)) is not None:
+                if length <= -9000 or re.match(r"-9{3,}(?!\d)", value):
+                    return True
+    return False
 
 
 def _colours(value: str) -> list[tuple[int, ...]]:
@@ -125,8 +148,16 @@ def hides(style: str) -> bool:
     rules = []
     for declaration in style.lower().split(";"):
         name, _, value = declaration.partition(":")
-        rules.append((name.strip(), value.replace("!important", "").strip()))
+        rules.append((name.strip(), _IMPORTANT.sub("", value).strip()))
 
+    # Padding as large as a negative margin puts the text back: columns of equal height, and
+    # backgrounds wider than the page, are made that way.
+    put_back = any(
+        (length := _length(part)) is not None and length >= 999
+        for name, value in rules
+        if name.startswith("padding")
+        for part in value.split()[:4]
+    )
     for name, value in rules:
         if name == "display" and value == "none":
             return True
@@ -135,11 +166,12 @@ def hides(style: str) -> bool:
         if name == "opacity" and (m := _NUMBER.fullmatch(value)):
             if float(m[1]) <= (10 if m[2] == "%" else 0.1):
                 return True
-        if name == "font-size" and (size := _length(value)) is not None and size <= 2:
+        if name == "font-size" and (size := _length(value, 0.16)) is not None and size <= 2:
             return True
-        if name in _OFFSETS and (offset := _length(value)) is not None and offset <= -999:
-            return True
-        if name == "transform" and (_FAR_AWAY.search(value) or _SCALED_TO_0.search(value)):
+        if name in _OFFSETS and (offset := _length(value, 1)) is not None and offset <= -999:
+            if not (put_back and name.startswith("margin")):
+                return True
+        if name == "transform" and (_moved_away(value) or _SCALED_TO_0.search(value)):
             return True
         if name == "scale" and value in ("0", "0%"):
             return True
@@ -165,8 +197,10 @@ def hides(style: str) -> bool:
     text = _colours(next((v for n, v in reversed(rules) if n == "color"), ""))
     if () in text:
         return True
+    if any(n in ("background", "background-image") and _PICTURE.search(v) for n, v in rules):
+        return False
     behind = next((v for n, v in reversed(rules) if n in ("background", "background-color")), "")
-    if not text or "url(" in behind or "gradient" in behind:
+    if not text:
         return False
     return any(
         all(abs(x - y) <= 8 for x, y in zip(text[0], colour, strict=True))

@@ -2,6 +2,7 @@ import argparse
 import copy
 import ipaddress
 import logging
+import os
 import sys
 from collections.abc import Iterator
 from datetime import datetime, timedelta
@@ -486,6 +487,12 @@ def run_audit(argv: list[str]) -> None:
         action="store_true",
         help="accept a log that begins partway or lacks earlier runs, such as one day's records",
     )
+    check.add_argument(
+        "--allow-unsigned",
+        action="store_true",
+        help="accept records without a signature in front of the first signed one: right if the "
+        "log goes back to before signing was turned on, but anyone could have written them",
+    )
     actions.add_parser("public-key", help="print the key others need to verify this log")
     args = parser.parse_args(argv)
     path = get_settings().audit_signing_key
@@ -509,27 +516,37 @@ def run_audit(argv: list[str]) -> None:
                 "public-key` prints on the server that wrote the log."
             )
         keys = [own.public_key()]
-    # Read before the log, so that every record they name is already in it.
-    heads = Heads(path).read() if own is not None else None
+    # This server's own last records, if it's this server's log. Read before the log, so that every
+    # record they name is already in it.
+    ours = own is not None and format_public_key(own.public_key()) in map(format_public_key, keys)
+    heads = Heads(path).read() if ours else None
     try:
         report = verify(read_lines(args.files), keys, heads)
     except OSError as e:
         fail(f"siftdog: cannot read {e.filename}: {e.strerror}")
-    raise SystemExit(print_report(report, args.partial))
+    raise SystemExit(print_report(report, args.partial, args.allow_unsigned))
 
 
 def read_lines(files: list[str]) -> Iterator[str]:
     for name in files:
-        if name == "-":
-            yield from sys.stdin
+        if name == "-":  # as UTF-8, which the log is, whatever the terminal uses
+            for line in sys.stdin.buffer:
+                yield line.decode("utf-8", errors="replace")
         else:
             with open(name, encoding="utf-8", errors="replace") as f:
                 yield from f
 
 
-def print_report(report: Report, partial: bool, most: int = 20) -> int:
+def print_report(report: Report, partial: bool, allow_unsigned: bool, most: int = 20) -> int:
     """Print what `siftdog audit verify` found; returns its exit code."""
-    failed = report.problems + ([] if partial else report.missing)
+    missing = [] if partial else report.missing
+    unsigned = ""
+    if report.unsigned:
+        count = "1 record" if report.unsigned == 1 else f"{report.unsigned} records"
+        unsigned = f"{count} in front of the first signed one can't be checked"
+    failed = report.problems + missing
+    if report.records and unsigned and not allow_unsigned:
+        failed.append(f"{unsigned}. If signing was off then, --allow-unsigned accepts them")
     if not report.records and not failed:
         print("NOT VERIFIED: there are no signed records here")
         return 1
@@ -539,7 +556,7 @@ def print_report(report: Report, partial: bool, most: int = 20) -> int:
         print(f"NOT VERIFIED: {what}")
         for problem in first_names(failed, most):
             print(f"  {problem}")
-        if not report.problems:
+        if missing and not report.problems:
             print("If that's expected, --partial checks the records that are here.")
     else:
         print(f"OK: {what}. None edited, removed or reordered.")
@@ -550,8 +567,8 @@ def print_report(report: Report, partial: bool, most: int = 20) -> int:
             print(f"Note: {gap}")
     if report.lost:
         print(f"Note: the server couldn't write {report.lost} records (its own log says why).")
-    if report.unsigned:
-        print(f"Note: {report.unsigned} records from before signing was on can't be checked.")
+    if unsigned and allow_unsigned:
+        print(f"Note: {unsigned}.")
     if report.records and not report.end_checked:
         print(
             "Note: records cut off the end wouldn't show here. Run this on the server, where "
@@ -594,9 +611,16 @@ def main(argv: list[str] | None = None) -> None:
     except PolicyError as e:
         fail(f"siftdog: {e}")
     try:
-        AuditLog.from_settings(settings)  # makes the signing key, or says why it can't
+        if audit := AuditLog.from_settings(settings):  # makes the signing key, or says why not
+            audit.check()
     except SigningKeyError as e:
         fail(f"siftdog: {e}")
+    except OSError as e:
+        user = f" for user ID {os.getuid()} (Siftdog's)" if hasattr(os, "getuid") else ""
+        fail(
+            f"siftdog: cannot write AUDIT_LOG {settings.audit_log}: {e.strerror}. Make it writable"
+            f"{user}, or set AUDIT_LOG=- to log to stdout."
+        )
     if args.command == "mcp":
         run_mcp_stdio(settings, policies)
         return

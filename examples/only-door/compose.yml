@@ -67,4 +67,9 @@ services:
 networks:
   sandbox:
     internal: true # no route out
+    # And none to the services on the Docker host, which `internal` alone leaves within reach.
+    # Needs Docker Engine 28 or later.
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+      com.docker.network.bridge.gateway_mode_ipv6: isolated
   internet: {}

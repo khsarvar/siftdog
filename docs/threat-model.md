@@ -42,7 +42,7 @@ dependencies.
 | A page gives instructions in plain sight | Counted in the audit record, not removed | **Not stopped.** The model has to treat page text as data, and its other tools have to be limited |
 | An agent floods a site, or runs up search costs | Rate limits per key by minute and day, crawl caps, time and size limits per page | Limits are per server process, not shared between replicas |
 | A stolen key | Keys are stored as SHA-256 only, can expire, be rotated, and be revoked within a second | Until it's revoked, the key works |
-| Someone edits the record of what an agent did | [Signed, linked records](../README.md#signed-records) | Whoever has the signing key can write a new log: send copies elsewhere |
+| Someone edits the record of what an agent did | [Signed, linked records](../README.md#signed-records) | Whoever has the signing key can write a new log: send copies elsewhere. Records from before signing was on can't be checked |
 | A web page in a user's browser calls a local `/mcp` | Host allowlist (`421`) and Origin check (`403`) | |
 
 ## What it doesn't do
@@ -50,7 +50,8 @@ dependencies.
 - **It can't make page text trustworthy.** An agent that obeys what it reads can still be misled
   within the sites it's allowed to open.
 - **It doesn't see what the agent does elsewhere**: files, shell commands, email, other MCP
-  servers, calls to the model's API.
+  servers, calls to the model's API. That API can open web addresses for the agent: see
+  [sandboxes.md](sandboxes.md).
 - **It doesn't judge the sites themselves.** There's no malware scan and no reputation list.
 - **Opening a URL is itself a message.** A site learns that the page was requested, when, and which
   one. An agent that picks between links an attacker prepared can pass on a little information with
